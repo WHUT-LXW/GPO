@@ -1,512 +1,153 @@
 /* ----------------------------------------------------------------
- * hnswatl.c -- ATL post-build repack on the original single-chain
- * pgvector 0.8.0 HNSW layout
+ * hnswatl.c -- ATL (Affinity-aware Tuple Layout)
  *
- * See hnswatl.h for the stage overview and error semantics.  This
- * implementation deliberately does NOT depend on SEN: ElementTuples
- * and NeighborTuples stay on one page chain, pages are filled by byte
- * capacity, and a page may mix both tuple types.
+ * Build-time optimization that reorders tuple placement within pages
+ * to improve buffer hit rate during HNSW search.
  *
- * Memory model (hnsw.atl_max_memory, auto = maintenance_work_mem/2):
- *   - stage 1 maps:        loc(8) + len(2) + type(1) bytes / tuple, plus
- *                          4 bytes / page for the O(1) location lookup
- *   - stage 2 counters:    M slots * 8 bytes / tuple (one unified set;
- *                          M is reduced automatically when needed)
- *   - stage 3 packing:     ~24 bytes / tuple of transient workspace
- *   - stage 4:             new location (8 bytes/tuple) + page arrays
- * Every checkpoint uses AtlCheckBudget(); a breach raises ERROR, which
- * AtlRepackMain catches during stages 1-3 and turns into a WARNING
- * ("falling back to default layout").  Stage 4 is not caught: it
- * overwrites the vanilla pages in place.
- * ---------------------------------------------------------------- */
+ * Affinity construction, packing and refinement.  Every access trace
+ * the re-layout pipeline collects (hnswrepack.c) is folded into
+ * bounded per-row Space-Saving counters; the greedy packing and the
+ * iterative refinement of the write order then read each tuple's
+ * top-K partners straight from those counters.
+ * ----------------------------------------------------------------
+ */
 
 #include "postgres.h"
 
-#include <float.h>
 #include <math.h>
+#include <float.h>
 
-#include "access/parallel.h"
-#include "catalog/storage.h"
 #include "hnsw.h"
-#include "hnswatl.h"
-#include "lib/pairingheap.h"
 #include "lib/simplehash.h"
 #include "miscadmin.h"
-#include "portability/instr_time.h"
-#include "storage/buffile.h"
-#include "storage/bufmgr.h"
-#include "storage/fd.h"
-#include "utils/datum.h"
 #include "utils/memutils.h"
-#include "utils/rel.h"
 
-/* ----------------------------------------------------------------
- * GUCs (registered in hnsw.c / HnswInit)
- * ---------------------------------------------------------------- */
-bool		atl_repack = false;
-bool		atl_enable = false;
-int			atl_sample_queries = 200;
-int			atl_ef_search = 64;
-int			atl_window = 100;
-int			atl_top_affinity = 20;
-int			atl_refine_iterations = 5;
-double		atl_decay_lambda = 0.0;
-int			atl_seed_softmax = 10;
-int			atl_max_memory = 0;
-int			atl_affinity_slots = 0;
-int			atl_affinity_slots_neighbor = 0;	/* accepted, unused */
-bool		atl_locality_score_enabled = false;
+/* GUC variables -- defined here, declared extern in hnswatl.h */
+int		atl_sample_queries = 200;
+int		atl_ef_search = 64;
+int		atl_window = 100;
+int		atl_top_affinity = 20;
+int		atl_refine_iterations = 5;
+double	atl_decay_lambda = 0;		/* 0 = auto (W/3) */
+int		atl_seed_softmax = 10;
+int		atl_max_memory = 0;		/* 0 = auto (maintenance_work_mem * 0.5) */
+int		atl_affinity_slots = 0;	/* M: 0 = auto: ceil(1.6 * K_affinity) */
+int		atl_affinity_slots_neighbor = 0;	/* 0 = auto: min(atl_affinity_slots,
+													 * atl_top_affinity + 4) */
 
-#define ATL_EMPTY_SLOT		UINT32_MAX
+/* ==================================================================
+ * Phase 2: Affinity Construction
+ *
+ * Folds the sampled query traces into time-decayed co-visit counters
+ * within a sliding window (plan Section 3.3, bounded-approximation
+ * variant):
+ *   1. While each query trace is collected, accumulate co-visit
+ *      affinities into per-row bounded Space-Saving counters -- one
+ *      counter set per tuple type (ElementTuple and NeighborTuple ID
+ *      spaces each get their own), each holding a fixed M slots per
+ *      tuple row.
+ *   2. After the last trace, pack the non-empty rows into a compact
+ *      CSR (AtlFinalizeCounters).  Packing, refinement and lookups
+ *      read each row's top-K entries on demand (AtlExtractRowTopK),
+ *      so no O(n * K) affinity matrix is ever materialized.
+ * ================================================================== */
 
-/* Convergence early-stop parameters (same as the GPO repack) */
-#define ATL_CONV_INTERVAL	50
-#define ATL_CONV_ROWS		1000
-#define ATL_CONV_JACCARD	0.95
-#define ATL_CONV_STREAK		2
-
-#define ATL_TRACE_INIT		4096
-
-/* ----------------------------------------------------------------
- * Configuration / memory budget
- * ---------------------------------------------------------------- */
-
-typedef struct AtlConfig
+/*
+ * Compare affinity entries by retention quality.
+ *
+ * Higher affinity is better.  Equal affinities are ordered by tuple ID so
+ * that both heap eviction and final output are deterministic.  The old
+ * affinity-only qsort left equal-affinity entries unordered; choosing the
+ * lower tuple ID merely canonicalizes that otherwise equivalent tie.
+ */
+static inline int
+AtlCompareAffinityQuality(const AtlAffinityEntry *a,
+						   const AtlAffinityEntry *b)
 {
-	bool		enabled;
-	int			sample_queries;
-	int			ef_search;
-	int			window;
-	int			top_affinity;
-	int			refine_iterations;
-	double		decay_lambda;
-	int			seed_softmax;
-	int			max_memory_mb;
-	int			affinity_slots;
-}			AtlConfig;
-
-static bool
-AtlEnabled(void)
-{
-	return atl_repack || atl_enable;
+	if (a->affinity > b->affinity)
+		return 1;
+	if (a->affinity < b->affinity)
+		return -1;
+	if (a->tuple_id < b->tuple_id)
+		return 1;
+	if (a->tuple_id > b->tuple_id)
+		return -1;
+	return 0;
 }
 
-static void
-AtlPopulateConfig(AtlConfig *cfg)
+/* Comparison function for final affinity-descending row order. */
+static int
+compare_affinity_desc(const void *a, const void *b)
 {
-	cfg->enabled = AtlEnabled();
-	cfg->sample_queries = atl_sample_queries;
-	cfg->ef_search = atl_ef_search;
-	cfg->window = atl_window;
-	cfg->top_affinity = atl_top_affinity;
-	cfg->refine_iterations = atl_refine_iterations;
-	cfg->decay_lambda = atl_decay_lambda;
-	cfg->seed_softmax = atl_seed_softmax;
-	cfg->max_memory_mb = atl_max_memory;
-	cfg->affinity_slots = atl_affinity_slots;
+	const AtlAffinityEntry *ea = (const AtlAffinityEntry *) a;
+	const AtlAffinityEntry *eb = (const AtlAffinityEntry *) b;
+	int			quality = AtlCompareAffinityQuality(ea, eb);
+
+	return -quality;
 }
 
+/* ----------------------------------------------------------------
+ * AtlMemoryBudget
+ *
+ * Return the memory budget for the ATL pipeline in bytes:
+ *   - hnsw.atl_max_memory > 0: the explicit value in MB
+ *   - 0 (auto): half of maintenance_work_mem
+ * ---------------------------------------------------------------- */
 static Size
-AtlMemoryBudget(const AtlConfig *cfg)
+AtlMemoryBudget(AtlConfig *config)
 {
-	if (cfg->max_memory_mb > 0)
-		return (Size) cfg->max_memory_mb * 1024 * 1024;
+	if (config->max_memory_mb > 0)
+		return (Size) config->max_memory_mb * 1024 * 1024;
 
 	return (Size) maintenance_work_mem * 1024L / 2;
 }
 
-static void
-AtlCheckBudget(MemoryContext ctx, const AtlConfig *cfg, Size *peak_mem,
-			   const char *stage)
+/* ----------------------------------------------------------------
+ * AtlCheckContextMemoryBudget
+ *
+ * Enforce the hnsw.atl_max_memory budget (auto = half of
+ * maintenance_work_mem) for an arbitrary ATL pipeline context.
+ * Measures the context with all its children and tracks the peak in
+ * *peak_mem for the end-of-pipeline memory log.
+ *
+ * Raises ERROR when the budget is exceeded; the re-layout pipeline's
+ * AtlRepackMain() catches it and falls back to the vanilla layout.
+ * ---------------------------------------------------------------- */
+void
+AtlCheckContextMemoryBudget(MemoryContext ctx, AtlConfig *config,
+							 Size *peak_mem, const char *stage)
 {
-	Size		used = MemoryContextMemAllocated(ctx, true);
-	Size		budget = AtlMemoryBudget(cfg);
+	Size		used;
+	Size		budget;
 
+	used = MemoryContextMemAllocated(ctx, true);
 	if (used > *peak_mem)
 		*peak_mem = used;
 
+	budget = AtlMemoryBudget(config);
 	if (used > budget)
 		ereport(ERROR,
 				(errcode(ERRCODE_OUT_OF_MEMORY),
-				 errmsg("ATL repack memory (%zu MB) exceeded hnsw.atl_max_memory budget (%zu MB) at %s",
+				 errmsg("ATL pipeline memory (%zu MB) exceeded hnsw.atl_max_memory budget (%zu MB) at stage %s",
 						used / (1024 * 1024), budget / (1024 * 1024), stage),
 				 errhint("Increase hnsw.atl_max_memory, or increase maintenance_work_mem (auto budget is half of it).")));
 }
 
-static double
-AtlElapsedMs(instr_time start)
-{
-	instr_time	end;
-
-	INSTR_TIME_SET_CURRENT(end);
-	INSTR_TIME_SUBTRACT(end, start);
-	return INSTR_TIME_GET_MILLISEC(end);
-}
-
-/* ----------------------------------------------------------------
- * BuildCallback sampling hook
- * ---------------------------------------------------------------- */
-
-void
-AtlRepackSampleHeaptid(HnswBuildState *buildstate, ItemPointer heaptid)
-{
-	if (!AtlEnabled())
-		return;
-
-	if (buildstate->atl_samples == NULL)
-	{
-		buildstate->atl_sample_cap = Max(atl_sample_queries, 1);
-		/* TopTransactionContext survives the per-tuple resets of the
-		 * index build scan; the array is released in FreeBuildState. */
-		buildstate->atl_samples =
-			(ItemPointerData *) MemoryContextAlloc(TopTransactionContext,
-												   (Size) buildstate->atl_sample_cap
-												   * sizeof(ItemPointerData));
-		buildstate->atl_n_samples = 0;
-		buildstate->atl_samples_seen = 0;
-	}
-
-	buildstate->atl_samples_seen++;
-
-	if (buildstate->atl_n_samples < buildstate->atl_sample_cap)
-		buildstate->atl_samples[buildstate->atl_n_samples++] = *heaptid;
-	else
-	{
-		uint64		j = (uint64) (RandomDouble()
-								  * (double) buildstate->atl_samples_seen);
-
-		if (j < (uint64) buildstate->atl_sample_cap)
-			buildstate->atl_samples[j] = *heaptid;
-	}
-}
-
-void
-AtlRepackFreeSamples(HnswBuildState *buildstate)
-{
-	if (buildstate->atl_samples != NULL)
-	{
-		pfree(buildstate->atl_samples);
-		buildstate->atl_samples = NULL;
-		buildstate->atl_sample_cap = 0;
-		buildstate->atl_n_samples = 0;
-		buildstate->atl_samples_seen = 0;
-	}
-}
-
-/* ----------------------------------------------------------------
- * Physical maps (unified ID space, IDs in (blkno, offno) order)
- * ---------------------------------------------------------------- */
-
-typedef struct AtlTupleRef
-{
-	BlockNumber blkno;
-	OffsetNumber offno;
-}			AtlTupleRef;
-
-typedef struct AtlMaps
-{
-	uint32		n_tuples;
-	uint32		n_elements;
-	uint32		n_neighbors;
-	AtlTupleRef *loc;			/* id -> old location, in (blkno, offno) order */
-	uint16	   *len;			/* id -> MAXALIGNed tuple length */
-	uint8	   *type;			/* id -> HNSW_ELEMENT/NEIGHBOR_TUPLE_TYPE */
-	uint32	   *page_base;		/* first ID of every data page + sentinel */
-	BlockNumber n_blocks;		/* relation size when the pages were scanned */
-	size_t		element_bytes;
-	size_t		neighbor_bytes;
-	uint32		n_pages;		/* data pages scanned */
-}			AtlMaps;
-
 /*
- * Per-tuple arrays outgrow palloc's 1 GB limit at 100M tuples (loc[]
- * alone is 1.6 GB), so large arrays use the huge allocation API.
- * pfree releases both kinds.
- */
-static void *
-AtlAllocArray(Size nmemb, Size size)
-{
-	Size		bytes = mul_size(nmemb, size);
-
-	if (bytes > MaxAllocSize)
-		return MemoryContextAllocHuge(CurrentMemoryContext, bytes);
-	return palloc(bytes);
-}
-
-static void *
-AtlReallocArray(void *ptr, Size nmemb, Size size)
-{
-	Size		bytes = mul_size(nmemb, size);
-
-	if (bytes > MaxAllocSize)
-		return repalloc_huge(ptr, bytes);
-	return repalloc(ptr, bytes);
-}
-
-/* Sample TID -> resolved tuple ID */
-typedef struct AtlSampleEntry
-{
-	ItemPointerData tid;
-	uint32		id;
-	bool		resolved;
-	char		status;
-}			AtlSampleEntry;
-
-static inline uint32
-AtlHashTid(ItemPointerData tid)
-{
-	uint64		key = ((uint64) ItemPointerGetBlockNumber(&tid) << 32) |
-		(uint64) ItemPointerGetOffsetNumber(&tid);
-
-	key ^= key >> 33;
-	key *= UINT64CONST(0xff51afd7ed558ccd);
-	key ^= key >> 33;
-	key *= UINT64CONST(0xc4ceb9fe1a85ec53);
-	key ^= key >> 33;
-	return (uint32) key;
-}
-
-#define SH_PREFIX atl_tidhash
-#define SH_ELEMENT_TYPE AtlSampleEntry
-#define SH_KEY_TYPE ItemPointerData
-#define SH_KEY tid
-#define SH_HASH_KEY(tb, key) AtlHashTid(key)
-#define SH_EQUAL(tb, a, b) ItemPointerEquals(&(a), &(b))
-#define SH_SCOPE extern
-#define SH_DECLARE
-#include "lib/simplehash.h"
-
-#define SH_PREFIX atl_tidhash
-#define SH_ELEMENT_TYPE AtlSampleEntry
-#define SH_KEY_TYPE ItemPointerData
-#define SH_KEY tid
-#define SH_HASH_KEY(tb, key) AtlHashTid(key)
-#define SH_EQUAL(tb, a, b) ItemPointerEquals(&(a), &(b))
-#define SH_SCOPE extern
-#define SH_DEFINE
-#include "lib/simplehash.h"
-
-/*
- * Resolve an old (blkno, offno) to its unified tuple ID.  IDs were
- * handed out in ascending (blkno, offno) scan order and every line
- * pointer of the scanned pages is in use, so the ID is the page's
- * first ID plus the offset.  page_base[blkno + 1] bounds the check.
- */
-static uint32
-AtlLocate(const AtlMaps *maps, BlockNumber blkno, OffsetNumber offno,
-		  uint8 expected_type, const char *what)
-{
-	uint32		id;
-
-	if (blkno < HNSW_HEAD_BLKNO || blkno >= maps->n_blocks ||
-		offno < FirstOffsetNumber)
-		elog(ERROR, "ATL repack: %s pointer (%u,%u) is out of range",
-			 what, blkno, offno);
-
-	id = maps->page_base[blkno] + (uint32) (offno - FirstOffsetNumber);
-	if (id >= maps->page_base[blkno + 1])
-		elog(ERROR, "ATL repack: %s pointer (%u,%u) has no tuple in the physical map",
-			 what, blkno, offno);
-
-	if (expected_type != 0 && maps->type[id] != expected_type)
-		elog(ERROR, "ATL repack: %s location (%u,%u) is not the expected tuple type",
-			 what, blkno, offno);
-
-	return id;
-}
-
-static void
-AtlMapsGrow(AtlMaps *maps, uint32 new_capacity)
-{
-	maps->loc = (AtlTupleRef *) AtlReallocArray(maps->loc, new_capacity,
-												sizeof(AtlTupleRef));
-	maps->len = (uint16 *) AtlReallocArray(maps->len, new_capacity,
-										   sizeof(uint16));
-	maps->type = (uint8 *) AtlReallocArray(maps->type, new_capacity,
-										   sizeof(uint8));
-}
-
-/*
- * Stage 1: one sequential scan over the data pages.  Assigns a stable
- * unified ID to every tuple, records its length/type/location and the
- * first ID of every page, and resolves the BuildCallback heap-TID
- * samples to element IDs.  Also keeps an element-ID reservoir as the
- * query set for parallel builds.
+ * Trace-phase sparse row table (batch 3 D9).
  *
- * The scan requires every line pointer of every data page to be in
- * use: AtlLocate() maps (blkno, offno) to an ID arithmetically.  An
- * index built by CREATE INDEX always satisfies this.
- */
-static void
-AtlAssignPhysicalIds(HnswBuildState *buildstate, AtlMaps *maps,
-					 atl_tidhash_hash * sample_hash,
-					 int *n_resolved, uint32 *reservoir, int reservoir_cap,
-					 int *n_reservoir, uint64 *elements_seen)
-{
-	Relation	index = buildstate->index;
-	ForkNumber	forkNum = buildstate->forkNum;
-	BlockNumber	nblocks = RelationGetNumberOfBlocksInFork(index, forkNum);
-	/* upper bound on the tuples one page can hold (smallest HNSW tuple
-	 * is a level-0 NeighborTuple of 36 bytes with its line pointer) */
-	uint32		max_per_page = (uint32) (BLCKSZ - MAXALIGN(SizeOfPageHeaderData) -
-										MAXALIGN(sizeof(HnswPageOpaqueData))) / 32;
-	uint32		capacity = 4096;
-
-	maps->loc = (AtlTupleRef *) AtlAllocArray(capacity, sizeof(AtlTupleRef));
-	maps->len = (uint16 *) AtlAllocArray(capacity, sizeof(uint16));
-	maps->type = (uint8 *) AtlAllocArray(capacity, sizeof(uint8));
-	maps->page_base = (uint32 *) AtlAllocArray((Size) nblocks + 1, sizeof(uint32));
-	maps->n_blocks = nblocks;
-
-	for (BlockNumber blkno = HNSW_HEAD_BLKNO; blkno < nblocks; blkno++)
-	{
-		Buffer		buf;
-		Page		page;
-		OffsetNumber maxoffno;
-
-		/*
-		 * Grow the maps before the page is locked: an out-of-memory
-		 * ERROR under the lock would leak it when stages 1-3 are caught
-		 * by AtlRepackMain().
-		 */
-		if (maps->n_tuples + max_per_page > capacity)
-		{
-			while (maps->n_tuples + max_per_page > capacity)
-				capacity *= 2;
-			AtlMapsGrow(maps, capacity);
-		}
-
-		buf = ReadBufferExtended(index, forkNum, blkno, RBM_NORMAL, NULL);
-		LockBuffer(buf, BUFFER_LOCK_SHARE);
-		page = BufferGetPage(buf);
-		maxoffno = PageGetMaxOffsetNumber(page);
-		maps->page_base[blkno] = maps->n_tuples;
-
-		for (OffsetNumber offno = FirstOffsetNumber; offno <= maxoffno; offno++)
-		{
-			ItemId		iid = PageGetItemId(page, offno);
-			Pointer		tup;
-			Size		tuplen;
-			uint32		id;
-			uint8		type;
-
-			if (!ItemIdIsNormal(iid))
-			{
-				UnlockReleaseBuffer(buf);
-				elog(ERROR, "ATL repack: line pointer %u of page %u in index \"%s\" is not in use",
-					 offno, blkno, RelationGetRelationName(index));
-			}
-
-			tup = (Pointer) PageGetItem(page, iid);
-			tuplen = ItemIdGetLength(iid);
-			type = *((uint8 *) tup);
-
-			if (type != HNSW_ELEMENT_TUPLE_TYPE &&
-				type != HNSW_NEIGHBOR_TUPLE_TYPE)
-			{
-				UnlockReleaseBuffer(buf);
-				elog(ERROR, "ATL repack: unrecognized tuple type %u at (%u,%u) in index \"%s\"",
-					 type, blkno, offno, RelationGetRelationName(index));
-			}
-
-			id = maps->n_tuples++;
-			maps->loc[id].blkno = blkno;
-			maps->loc[id].offno = offno;
-			maps->len[id] = (uint16) tuplen;
-			maps->type[id] = type;
-
-			if (type == HNSW_ELEMENT_TUPLE_TYPE)
-			{
-				HnswElementTuple etup = (HnswElementTuple) tup;
-
-				maps->n_elements++;
-				maps->element_bytes += tuplen;
-
-				/* Resolve sampled heap TIDs carried by this element */
-				for (int i = 0; i < HNSW_HEAPTIDS; i++)
-				{
-					AtlSampleEntry *se;
-
-					if (!ItemPointerIsValid(&etup->heaptids[i]))
-						break;
-					se = atl_tidhash_lookup(sample_hash, etup->heaptids[i]);
-					if (se != NULL && !se->resolved)
-					{
-						se->id = id;
-						se->resolved = true;
-						(*n_resolved)++;
-					}
-				}
-
-				/* Reservoir over element IDs (parallel-build fallback) */
-				(*elements_seen)++;
-				if (*n_reservoir < reservoir_cap)
-					reservoir[(*n_reservoir)++] = id;
-				else
-				{
-					uint64		j = (uint64) (RandomDouble()
-											  * (double) *elements_seen);
-
-					if (j < (uint64) reservoir_cap)
-						reservoir[j] = id;
-				}
-			}
-			else
-			{
-				maps->n_neighbors++;
-				maps->neighbor_bytes += tuplen;
-			}
-		}
-
-		UnlockReleaseBuffer(buf);
-		maps->n_pages++;
-		CHECK_FOR_INTERRUPTS();
-	}
-
-	/* sentinel behind the last page, for AtlLocate's range check */
-	maps->page_base[nblocks] = maps->n_tuples;
-}
-
-/* ----------------------------------------------------------------
- * Trace entries and bounded Space-Saving counters
- * ---------------------------------------------------------------- */
-
-typedef struct AtlTraceEntry
-{
-	uint32		tuple_id;
-	uint8		type;
-	uint8		layer;
-	uint16		padding;
-}			AtlTraceEntry;
-
-typedef struct AtlQueryTrace
-{
-	int			nentries;
-	int			max_entries;
-	AtlTraceEntry *entries;
-}			AtlQueryTrace;
-
-typedef struct AtlSlot
-{
-	uint32		partner;		/* ATL_EMPTY_SLOT when unused */
-	float		weight;
-}			AtlSlot;
-
-/*
- * Trace-phase sparse row table (batch 3 D9 of the GPO repack).
- *
- * The 400 sample queries touch a bounded set of tuples, so a dense
- * n_rows x M array is mostly empty (0.37% non-empty rows at 100M
- * tuples, i.e. 44.8 GB of mostly unused slots).  During the trace a
- * row hash whose entries own one M-slot block each replaces it.  A
- * block starts all-empty exactly like a dense row, so the Space-Saving
- * semantics -- which slot a free partner lands in and the "first
- * minimum slot" eviction choice -- are unchanged.
+ * The dense n_rows x M array only ever holds a few hundred thousand
+ * non-empty rows even at 100M tuples (the 400 sample queries touch a
+ * bounded set of tuples), so 44.8 GB of mostly-empty slots are
+ * replaced by a row hash whose entries own one M-slot block each.
+ * The block starts all-empty exactly like a dense row, so the
+ * Space-Saving semantics -- including which slot a free partner lands
+ * in and the "first minimum slot" eviction choice -- are unchanged.
  */
 typedef struct AtlRowBlock
 {
 	uint32		row;			/* row ID (hash key) */
-	AtlSlot    *slots;			/* M slots of this row */
+	AtlSlot   *slots;			/* M slots of this row */
 	char		status;			/* simplehash bucket status */
 }			AtlRowBlock;
 
@@ -518,7 +159,7 @@ AtlHashRow(uint32 row)
 	return h ^ (h >> 16);
 }
 
-#define SH_PREFIX atl_rowhash
+#define SH_PREFIX rowcounter
 #define SH_ELEMENT_TYPE AtlRowBlock
 #define SH_KEY_TYPE uint32
 #define SH_KEY row
@@ -528,7 +169,7 @@ AtlHashRow(uint32 row)
 #define SH_DECLARE
 #include "lib/simplehash.h"
 
-#define SH_PREFIX atl_rowhash
+#define SH_PREFIX rowcounter
 #define SH_ELEMENT_TYPE AtlRowBlock
 #define SH_KEY_TYPE uint32
 #define SH_KEY row
@@ -538,90 +179,64 @@ AtlHashRow(uint32 row)
 #define SH_DEFINE
 #include "lib/simplehash.h"
 
-/*
- * Direct-mapped cache in front of the row hash: offers arrive in
- * bursts for the same row (every window partner of one trace entry is
- * offered twice), so a hit skips the hash probe.  The cached block
- * pointer is stable for the counter's lifetime.
- */
-#define ATL_ROW_CACHE_SIZE 1024
-
-typedef struct AtlRowCacheEntry
-{
-	uint32		row_plus1;		/* row ID + 1; 0 = empty */
-	AtlSlot    *slots;
-}			AtlRowCacheEntry;
-
-typedef struct AtlCounters
-{
-	uint32		n_rows;
-	int			m_slots;
-	atl_rowhash_hash *rowhash;	/* trace phase: sparse row blocks */
-	AtlRowCacheEntry *row_cache;
-	MemoryContext context;		/* owns the row hash and the blocks */
-	AtlSlot    *slots;			/* CSR after finalize: the non-empty
-								 * slots of all rows, in row/slot order */
-	int32	   *row_off;			/* CSR row offsets, n_rows + 1 entries */
-	uint32		n_slots;		/* CSR slot count (nnz) */
-	uint32		n_nonempty_rows;
-	uint64		offers;
-	uint64		evictions;
-	uint64		used_slots;		/* non-empty slots */
-	bool		finalized;		/* CSR built? */
-}			AtlCounters;
-
-typedef struct AtlAccumulator
-{
-	AtlCounters counters;
-	uint32		n_tuples;
-	int			n_completed;
-	int			effective_window;
-	float		effective_lambda;
-}			AtlAccumulator;
-
-/*
- * Initialize the bounded counter set: only the row hash is created
- * here; a row's M slots are allocated on its first offer, from `ctx`
- * (offers run with a short-lived per-query context current).
- */
+/* ----------------------------------------------------------------
+ * AtlInitCounters
+ *
+ * Initialize one bounded counter set for trace collection: only the
+ * sparse row hash is created here; a row's M slots are allocated on
+ * its first offer.  Every slot (and every byte of a fresh block) is
+ * marked empty with one memset (partner = ATL_EMPTY_SLOT is
+ * all-ones): palloc0 alone leaves partner == 0 (a valid tuple ID), so
+ * the empty marker must be written explicitly.
+ *
+ * INVARIANT: the 0xFF fill also makes the weight of every empty slot
+ * a NaN.  No path may read an empty slot's weight: every consumer
+ * tests partner != ATL_EMPTY_SLOT first and never compares or sums
+ * the weight of an empty slot (AtlOfferToCounters skips empty slots
+ * in its min scan, the row views / row-weight sums skip them, and
+ * AtlRepackTopKPartners filters them out before qsort).
+ * ---------------------------------------------------------------- */
 static void
-AtlInitCounters(AtlCounters *counters, MemoryContext ctx, uint32 n_rows,
-				int m_slots)
+AtlInitCounters(AtlBoundedCounters *counters, uint32 n_rows, int m_slots)
 {
 	memset(counters, 0, sizeof(*counters));
 	counters->n_rows = n_rows;
 	counters->m_slots = m_slots;
-	counters->context = ctx;
-	counters->rowhash = atl_rowhash_create(ctx, 1024, NULL);
+	counters->context = CurrentMemoryContext;
+	counters->rowhash = rowcounter_create(counters->context, 1024, NULL);
 	counters->row_cache = (AtlRowCacheEntry *)
-		MemoryContextAllocZero(ctx, ATL_ROW_CACHE_SIZE * sizeof(AtlRowCacheEntry));
+		palloc0(ATL_ROW_CACHE_SIZE * sizeof(AtlRowCacheEntry));
 }
 
 /* Free every sparse row block, then the hash table itself. */
 static void
-AtlFreeSparseRows(AtlCounters *counters)
+AtlFreeSparseRows(AtlBoundedCounters *counters)
 {
 	if (counters->rowhash != NULL)
 	{
-		atl_rowhash_iterator it;
+		rowcounter_iterator it;
 		AtlRowBlock *rb;
 
-		atl_rowhash_start_iterate(counters->rowhash, &it);
-		while ((rb = atl_rowhash_iterate(counters->rowhash, &it)) != NULL)
+		rowcounter_start_iterate(counters->rowhash, &it);
+		while ((rb = rowcounter_iterate(counters->rowhash, &it)) != NULL)
 		{
 			if (rb->slots != NULL)
 				pfree(rb->slots);
 			rb->slots = NULL;
 		}
 
-		atl_rowhash_destroy(counters->rowhash);
+		rowcounter_destroy(counters->rowhash);
 		counters->rowhash = NULL;
 	}
 }
 
-/* Free the counter set (sparse rows or the finalized CSR). */
+/* ----------------------------------------------------------------
+ * AtlFreeCounters
+ *
+ * Free one bounded counter set (sparse rows or the finalized CSR).
+ * ---------------------------------------------------------------- */
 static void
-AtlFreeCounters(AtlCounters *counters)
+AtlFreeCounters(AtlBoundedCounters *counters)
 {
 	AtlFreeSparseRows(counters);
 
@@ -646,43 +261,46 @@ AtlFreeCounters(AtlCounters *counters)
 	counters->finalized = false;
 }
 
-/*
- * Offer one (partner, weight) contribution to a tuple row's M bounded
- * slots (single linear probe):
+/* ----------------------------------------------------------------
+ * AtlOfferToCounters
+ *
+ * Offer one (partner, weight) contribution to a tuple row's M
+ * bounded slots (single linear probe):
  *   - partner already monitored  -> exact accumulation
  *   - not monitored, free slot   -> insert
  *   - not monitored, row full    -> Space-Saving eviction: the new
- *     partner replaces the minimum-weight slot and inherits its
- *     weight, so the retained weight only ever over-estimates.
+ *     key replaces the minimum-weight slot and inherits its weight
+ *     (classic semantics), so the retained weight only ever
+ *     over-estimates.
  *
- * INVARIANT: a fresh block is memset to 0xFF (batch 1 D2), which makes
- * the weight of every empty slot a NaN.  No path may read an empty
- * slot's weight: AtlOffer() only reaches the eviction with a full row,
- * and every consumer tests partner != ATL_EMPTY_SLOT first.
- */
+ * The row's block is created on first offer (D9).  Offers can run
+ * with a short-lived caller context current (the repack trace uses a
+ * per-query context), so blocks come from counters->context.
+ * ---------------------------------------------------------------- */
 static void
-AtlOffer(AtlCounters *counters, uint32 row, uint32 partner, float weight)
+AtlOfferToCounters(AtlBoundedCounters *counters, uint32 row,
+					uint32 partner, float weight)
 {
-	AtlSlot    *slots;
+	AtlRowBlock *rb;
+	AtlSlot   *slots;
+	bool		found;
 	int			m = counters->m_slots;
 	int			free_slot = -1;
 	int			min_slot = 0;
-	AtlRowCacheEntry *ce = &counters->row_cache[AtlHashRow(row) & (ATL_ROW_CACHE_SIZE - 1)];
+	uint32		ci = AtlHashRow(row) & (ATL_ROW_CACHE_SIZE - 1);
+	AtlRowCacheEntry *ce = &counters->row_cache[ci];
 
+	/* A hit skips the hash probe; the block pointer itself is stable */
 	if (ce->row_plus1 == row + 1)
-	{
 		slots = ce->slots;
-	}
 	else
 	{
-		AtlRowBlock *rb;
-		bool		found;
-
-		rb = atl_rowhash_insert(counters->rowhash, row, &found);
+		rb = rowcounter_insert(counters->rowhash, row, &found);
 		if (!found)
 		{
 			rb->slots = (AtlSlot *)
-				MemoryContextAlloc(counters->context, (Size) m * sizeof(AtlSlot));
+				MemoryContextAlloc(counters->context,
+								   (Size) m * sizeof(AtlSlot));
 			memset(rb->slots, 0xFF, (Size) m * sizeof(AtlSlot));
 		}
 		slots = rb->slots;
@@ -717,7 +335,7 @@ AtlOffer(AtlCounters *counters, uint32 row, uint32 partner, float weight)
 		return;
 	}
 
-	/* Space-Saving eviction; retained weight only over-estimates */
+	/* Row full: Space-Saving eviction */
 	slots[min_slot].weight += weight;
 	slots[min_slot].partner = partner;
 	counters->evictions++;
@@ -725,25 +343,26 @@ AtlOffer(AtlCounters *counters, uint32 row, uint32 partner, float weight)
 
 /*
  * Row access for consumers: slot order is preserved in both shapes
- * (the sparse M-slot block before finalize, the CSR range after).
+ * (sparse M-slot block before finalize, CSR range after).
  */
-static void
-AtlCountersGetRow(const AtlCounters *counters, uint32 row,
-				  const AtlSlot **slots, int *n_slots)
+void
+AtlCountersGetRow(const AtlBoundedCounters *counters, uint32 row,
+				   const AtlSlot **slots, int *n_slots)
 {
 	Assert(row < counters->n_rows);
 
 	if (counters->finalized)
 	{
 		int32		start = counters->row_off[row];
-		int			n = (int) (counters->row_off[row + 1] - start);
+		int32		end = counters->row_off[row + 1];
+		int			n = (int) (end - start);
 
 		*slots = n > 0 ? &counters->slots[start] : NULL;
 		*n_slots = n;
 	}
 	else
 	{
-		AtlRowBlock *rb = atl_rowhash_lookup(counters->rowhash, row);
+		AtlRowBlock *rb = rowcounter_lookup(counters->rowhash, row);
 
 		if (rb == NULL)
 		{
@@ -771,79 +390,82 @@ AtlCompareRowBlockPtr(const void *a, const void *b)
 	return 0;
 }
 
-/*
- * Fold the sparse trace-phase rows into the compact CSR consumed by
- * packing, refinement, the locality score and the assembly:
+/* ----------------------------------------------------------------
+ * AtlFinalizeCounters
  *
+ * Fold the sparse trace-phase rows into the compact CSR consumed by
+ * packing and refinement.
+ *
+ * Steps:
  *   1. collect the row blocks and sort them by row ID (hash iteration
  *      order must never leak into the result);
- *   2. count the non-empty slots (nnz) and the non-empty rows;
- *   3. fill row_off[n_rows + 1] and copy each row's non-empty slots, in
- *      slot order, into slots[nnz].
+ *   2. count the non-empty slots (nnz) and non-empty rows;
+ *   3. fill row_off[n_rows + 1] and, row by row, copy each row's
+ *      non-empty slots in slot order into slots[nnz].
  *
- * Every consumer therefore sees the same sequence of slots per row
- * that the former dense layout produced.
- */
+ * The CSR keeps the exact contents and relative order of the dense
+ * layout's non-empty slots per row, so every consumer (sequential
+ * weight sums, top-K qsort input, fill statistics) sees the same
+ * sequence it saw when reading the dense array.
+ * ---------------------------------------------------------------- */
 static void
-AtlFinalizeCounters(AtlCounters *counters)
+AtlFinalizeCounters(AtlBoundedCounters *counters)
 {
 	AtlRowBlock **blocks;
 	uint32		nblocks;
-	atl_rowhash_iterator it;
+	rowcounter_iterator it;
 	AtlRowBlock *rb;
 	Size		nnz = 0;
 	uint32		n_nonempty = 0;
 	uint32		pos;
 	int32	   *row_off;
-	AtlSlot    *csr;
+	AtlSlot   *csr;
 	Size		off = 0;
-	instr_time	start;
 
 	if (counters->finalized)
 		return;
 
-	INSTR_TIME_SET_CURRENT(start);
-
 	nblocks = counters->rowhash != NULL ? counters->rowhash->members : 0;
 	blocks = (AtlRowBlock **)
-		AtlAllocArray((Size) Max(nblocks, 1), sizeof(AtlRowBlock *));
+		palloc((Size) Max(nblocks, 1) * sizeof(AtlRowBlock *));
 
 	pos = 0;
 	if (counters->rowhash != NULL)
 	{
-		atl_rowhash_start_iterate(counters->rowhash, &it);
-		while ((rb = atl_rowhash_iterate(counters->rowhash, &it)) != NULL)
+		rowcounter_start_iterate(counters->rowhash, &it);
+		while ((rb = rowcounter_iterate(counters->rowhash, &it)) != NULL)
 			blocks[pos++] = rb;
 	}
 	Assert(pos == nblocks);
 
 	if (nblocks > 1)
-		qsort(blocks, nblocks, sizeof(AtlRowBlock *), AtlCompareRowBlockPtr);
+		qsort(blocks, nblocks, sizeof(AtlRowBlock *),
+			  AtlCompareRowBlockPtr);
 
 	/* Pass 1: nnz and non-empty row count */
 	for (uint32 i = 0; i < nblocks; i++)
 	{
-		AtlSlot    *slots = blocks[i]->slots;
+		AtlSlot   *slots = blocks[i]->slots;
 		uint32		cnt = 0;
 
 		for (int s = 0; s < counters->m_slots; s++)
-		{
 			if (slots[s].partner != ATL_EMPTY_SLOT)
 				cnt++;
-		}
 		nnz += cnt;
 		if (cnt > 0)
 			n_nonempty++;
 	}
 
-	/* int32 offsets: nnz is bounded by the tuple count times M */
+	/* int32 offsets: nnz is bounded by the number of tuples times M,
+	 * well inside int32 for every supported build size */
 	if (nnz > (Size) PG_INT32_MAX)
-		elog(ERROR, "ATL repack: the counters need %zu slots, more than int32 offsets allow",
-			 nnz);
+		elog(ERROR, "ATL Phase 2: counter CSR needs %zu slots, more than "
+			 "int32 offsets allow", nnz);
 
-	row_off = (int32 *) AtlAllocArray((Size) counters->n_rows + 1,
-									   sizeof(int32));
-	csr = nnz > 0 ? (AtlSlot *) AtlAllocArray(nnz, sizeof(AtlSlot)) : NULL;
+	row_off = (int32 *) palloc(((Size) counters->n_rows + 1) * sizeof(int32));
+	csr = nnz > 0
+		? (AtlSlot *) palloc(nnz * sizeof(AtlSlot))
+		: NULL;
 
 	/* Pass 2: row_off + slot copy, both in row/slot order */
 	pos = 0;
@@ -853,7 +475,7 @@ AtlFinalizeCounters(AtlCounters *counters)
 
 		if (pos < nblocks && blocks[pos]->row == r)
 		{
-			AtlSlot    *slots = blocks[pos]->slots;
+			AtlSlot   *slots = blocks[pos]->slots;
 
 			for (int s = 0; s < counters->m_slots; s++)
 			{
@@ -869,7 +491,7 @@ AtlFinalizeCounters(AtlCounters *counters)
 
 	pfree(blocks);
 
-	/* the sparse blocks are no longer needed */
+	/* The sparse blocks are no longer needed */
 	AtlFreeSparseRows(counters);
 
 	counters->slots = csr;
@@ -879,2099 +501,1697 @@ AtlFinalizeCounters(AtlCounters *counters)
 	counters->used_slots = nnz;
 	counters->finalized = true;
 
-	elog(INFO, "ATL repack: counters converted to CSR "
-		 "(non_empty_rows=%u of %u, slots=%u, row_off=%.1f MB + slots=%.1f MB) "
-		 "in %.3f ms",
-		 n_nonempty, counters->n_rows, counters->n_slots,
-		 (double) (((Size) counters->n_rows + 1) * sizeof(int32)) / (1024.0 * 1024.0),
-		 (double) (nnz * sizeof(AtlSlot)) / (1024.0 * 1024.0),
-		 AtlElapsedMs(start));
+	elog(INFO, "ATL Phase 2: counters converted to CSR (n_rows=%u, "
+		 "non_empty_rows=%u, slots=%u, row_off=%.1f MB + slots=%.1f MB)",
+		 counters->n_rows, counters->n_nonempty_rows, counters->n_slots,
+		 (double) (((Size) counters->n_rows + 1) * sizeof(int32))
+		 / (1024.0 * 1024.0),
+		 (double) (nnz * sizeof(AtlSlot)) / (1024.0 * 1024.0));
 }
 
-/*
- * Fold one query trace.  Unlike the SEN/GPO version there is only one
- * counter set, and pairs are formed across tuple types as well: an
- * ElementTuple and the NeighborTuple read right after it are exactly
- * the kind of pair ATL wants on the same page.
- */
-static void
-AtlFoldTrace(AtlAccumulator *acc, AtlQueryTrace *trace)
+void
+AtlFinalizeAccumulator(AtlAccumulator *acc)
+{
+	AtlFinalizeCounters(&acc->element_counters);
+	AtlFinalizeCounters(&acc->neighbor_counters);
+}
+
+/* ----------------------------------------------------------------
+ * AtlLogCountersStats
+ *
+ * Log per-type counter statistics after all traces are folded:
+ * offers, evictions, and the average fill rate over all row slots.
+ * ---------------------------------------------------------------- */
+void
+AtlLogCountersStats(const char *label, const AtlBoundedCounters *counters)
+{
+	Size		n_slots = (Size) counters->n_rows * counters->m_slots;
+	uint64		used = counters->used_slots;
+
+	/* used_slots is maintained by AtlOfferToCounters (one increment
+	 * per free-slot insert, none on accumulation or eviction), so the
+	 * fill percentage is identical to counting the dense array; after
+	 * finalize it equals the CSR slot count. */
+	Assert(counters->finalized ? used == counters->n_slots : true);
+
+	elog(INFO, "ATL Phase 1: %s counters: offers=" UINT64_FORMAT
+		 ", evictions=" UINT64_FORMAT ", fill=%.1f%% (M=%d)",
+		 label, counters->offers, counters->evictions,
+		 n_slots > 0 ? 100.0 * (double) used / (double) n_slots : 0.0,
+		 counters->m_slots);
+}
+
+/* ----------------------------------------------------------------
+ * AtlFoldTraceIntoCounters
+ *
+ * Fold one finished query trace into the bounded accumulators.
+ *
+ * For each pair of same-type entries within the sliding window W,
+ * compute a time-decayed affinity contribution and offer it
+ * symmetrically to both tuple rows: ElementTuple pairs accumulate
+ * into the element counters and NeighborTuple pairs into the
+ * neighbor counters in a single pass.
+ * ---------------------------------------------------------------- */
+void
+AtlFoldTraceIntoCounters(AtlAccumulator *acc, AtlQueryTrace *trace)
 {
 	int			n = trace->nentries;
 	AtlTraceEntry *entries = trace->entries;
-	uint32		n_tuples = acc->n_tuples;
 
 	for (int i = 0; i < n; i++)
 	{
-		int			max_j = Min(i + acc->effective_window, n);
-		uint32		ti = entries[i].tuple_id;
+		AtlTraceEntry *ei = &entries[i];
+		uint8		type = ei->type;
+		uint32		n_tuples = (type == ATL_TUPLE_ELEMENT)
+			? (uint32) acc->n_elements : (uint32) acc->n_neighbors;
 
-		if (ti >= n_tuples)
-			elog(ERROR, "ATL repack: trace tuple id %u out of range", ti);
-
-		for (int j = i + 1; j < max_j; j++)
 		{
-			uint32		tj = entries[j].tuple_id;
-			float		decay;
+			int			max_j = Min(i + acc->effective_window, n);
+			uint32		ti = ei->tuple_id;
 
-			if (ti == tj)
-				continue;
-			if (tj >= n_tuples)
-				elog(ERROR, "ATL repack: trace tuple id %u out of range", tj);
+			for (int j = i + 1; j < max_j; j++)
+			{
+				AtlTraceEntry *ej = &entries[j];
+				uint32		tj;
+				float		decay;
+				AtlBoundedCounters *counters;
 
-			decay = expf(-(float) (j - i) / acc->effective_lambda);
-			AtlOffer(&acc->counters, ti, tj, decay);
-			AtlOffer(&acc->counters, tj, ti, decay);
+				if (ej->type != type)
+					continue;
+
+				tj = ej->tuple_id;
+				if (ti == tj)
+					continue;
+
+				/* Bounds check: ti, tj are used as row indices below */
+				if (ti >= n_tuples || tj >= n_tuples)
+					elog(ERROR, "ATL Phase 2: tuple_id out of range "
+						 "(ti=%u, tj=%u, n_tuples=%d)",
+						 ti, tj, (int) n_tuples);
+
+				decay = expf(-(float) (j - i) / acc->effective_lambda);
+
+				counters = (type == ATL_TUPLE_ELEMENT)
+					? &acc->element_counters : &acc->neighbor_counters;
+
+				/* Symmetric: both tuple rows see the contribution */
+				AtlOfferToCounters(counters, ti, tj, decay);
+				AtlOfferToCounters(counters, tj, ti, decay);
+			}
 		}
 	}
-}
-
-/*
- * Counter statistics after the trace: offers, evictions, the fill rate
- * over the n_rows x M slots a dense layout would have used, and how
- * much is actually allocated (the sparse row blocks).
- */
-static void
-AtlLogCounters(const AtlCounters *counters)
-{
-	Size		dense_slots = (Size) counters->n_rows * counters->m_slots;
-	uint32		nblocks = counters->rowhash != NULL ? counters->rowhash->members : 0;
-	Size		live_bytes = (Size) nblocks * counters->m_slots * sizeof(AtlSlot);
-
-	elog(INFO, "ATL repack: unified counters: rows=%u M=%d offers=" UINT64_FORMAT
-		 " evictions=" UINT64_FORMAT " fill=%.1f%%, %u rows allocated (%.1f MB of %.1f MB)",
-		 counters->n_rows, counters->m_slots,
-		 counters->offers, counters->evictions,
-		 dense_slots > 0 ? 100.0 * (double) counters->used_slots / (double) dense_slots : 0.0,
-		 nblocks, (double) live_bytes / (1024.0 * 1024.0),
-		 (double) dense_slots * sizeof(AtlSlot) / (1024.0 * 1024.0));
-}
-
-/*
- * Choose M (slots per row).  An explicit hnsw.atl_affinity_slots is
- * honored as-is; 0 resolves to ceil(1.6 * K), the measured optimum of
- * the GPO repack, clamped to [8, 1024].  The counter rows are sparse,
- * so M is not lowered for the budget any more: the budget is enforced
- * on the actual usage at the checkpoints.  The fixed per-tuple maps
- * must still fit 3/4 of the budget, otherwise the repack gives up
- * here and the vanilla layout is kept.
- */
-static int
-AtlChooseSlots(const AtlConfig *cfg, uint32 n_rows, Size *budget_out)
-{
-	Size		budget = AtlMemoryBudget(cfg);
-	Size		available = budget - budget / 4;
-	uint32		top_affinity = cfg->top_affinity > 0 ? cfg->top_affinity : 20;
-	int			m_auto = Max(8, Min(1024, (int) ((top_affinity * 8 + 4) / 5)));
-	double		fixed_per_row = (double) (sizeof(AtlTupleRef) + sizeof(uint16) +
-										 sizeof(uint8) + sizeof(int32) + 4 + 4 + 8 + 24);
-	double		fixed_bytes;
-
-	*budget_out = budget;
-
-	fixed_bytes = fixed_per_row * (double) n_rows + 1024.0 * 1024.0;
-	if ((double) available <= fixed_bytes)
-		ereport(ERROR,
-				(errcode(ERRCODE_OUT_OF_MEMORY),
-				 errmsg("ATL repack: hnsw.atl_max_memory budget (%zu MB) cannot hold the per-tuple maps and packing workspace for %u tuples",
-						budget / (1024 * 1024), n_rows),
-				 errhint("Increase hnsw.atl_max_memory, or increase maintenance_work_mem (auto budget is half of it).")));
-
-	if (cfg->affinity_slots > 0)
-		return cfg->affinity_slots;
-
-	return m_auto;
 }
 
 /* ----------------------------------------------------------------
- * Row view over the unified counters (with a small direct-mapped memo)
+ * AtlInitAccumulatorCounters
+ *
+ * Counter-set initialization of the re-layout pipeline
+ * (AtlRepackMain): resets the accumulator, records the tuple
+ * counts, derives the fold parameters (window W, decay lambda) and
+ * the per-type slot counts (m_e, m_n), and initializes both bounded
+ * counter sets.  D9: only the sparse row hashes are allocated here;
+ * a row's M slots are allocated on its first offer and packed into
+ * the CSR by AtlFinalizeAccumulator after the trace.
+ *
+ * The caller is responsible for the n_tuples > 0 and S > 0 sanity
+ * checks and for the memory budget check after this returns.
  * ---------------------------------------------------------------- */
-
-#define ATL_MEMO_MAX_ROWS	4096
-#define ATL_MEMO_MAX_BYTES	(4 * 1024 * 1024)
-
-typedef struct AtlCountersView
+void
+AtlInitAccumulatorCounters(AtlAccumulator *acc, AtlConfig *config,
+							int n_elements, int n_neighbors)
 {
-	const AtlCounters *counters;
 	int			top_affinity;
-	int			row_len;
-	uint32		memo_len;		/* power of two, 0 = no memo */
-	AtlSlot    *memo;			/* memo_len * row_len */
-	uint32	   *memo_tag;
-	uint32	   *memo_n;
-	uint32		current;
-}			AtlCountersView;
+	int			m_e;
+	int			m_n;
 
-static int
-AtlCompareSlotDesc(const void *a, const void *b)
-{
-	const AtlSlot *sa = (const AtlSlot *) a;
-	const AtlSlot *sb = (const AtlSlot *) b;
+	acc->n_completed = 0;
+	acc->n_elements = n_elements;
+	acc->n_neighbors = n_neighbors;
 
-	if (sa->weight > sb->weight)
-		return -1;
-	if (sa->weight < sb->weight)
-		return 1;
-	if (sa->partner < sb->partner)
-		return -1;
-	if (sa->partner > sb->partner)
-		return 1;
-	return 0;
+	/* Decay parameters (0 = auto: W / 3), same defaults as Phase 2 */
+	acc->effective_window = (config->window > 0) ? config->window : 100;
+	acc->effective_lambda = (config->decay_lambda > 0.0)
+		? (float) config->decay_lambda
+		: (float) acc->effective_window / 3.0f;
+	/* Guard against zero or denormal lambda → division by zero in expf(-delta/lambda) */
+	if (acc->effective_lambda < FLT_MIN)
+		acc->effective_lambda = (float) acc->effective_window / 3.0f;
+
+	/*
+	 * The two slot counts are split by tuple type: ElementTuple rows
+	 * keep hnsw.atl_affinity_slots (m_e) because their counters run
+	 * nearly full, while NeighborTuple rows use m_n =
+	 * hnsw.atl_affinity_slots_neighbor (0 = auto: min(m_e,
+	 * top_affinity + 4)) — measured on Glove100K the neighbor
+	 * counters only fill ~3.7% of M=64 (~2.4 distinct partners per
+	 * row), so 24 auto slots (still above top_affinity=20, hence no
+	 * top-K truncation) cut that side from ~51 MB to ~19 MB.
+	 *
+	 * m_e itself defaults to auto: 0 resolves to ceil(1.6 × K) —
+	 * enough headroom above K_affinity that the element counters
+	 * rarely evict, clamped to [8, 1024].  With the default
+	 * K_affinity=20 this gives M=32, the previously measured optimum.
+	 */
+	top_affinity = config->top_affinity;
+	if (top_affinity <= 0)
+		top_affinity = 20;
+	m_e = (config->affinity_slots > 0)
+		? config->affinity_slots
+		: Max(8, Min(1024, (top_affinity * 8 + 4) / 5));
+	m_n = (config->affinity_slots_neighbor > 0)
+		? config->affinity_slots_neighbor
+		: Min(m_e, top_affinity + 4);
+
+	/*
+	 * D9: the dense n_rows x M array is gone; the trace phase allocates
+	 * only the rows that receive offers.  What must still fit in one
+	 * palloc is the finalized int32 row_off array (4 bytes per row).
+	 */
+	if ((Size) n_elements + 1 > MaxAllocSize / sizeof(int32))
+		elog(ERROR, "ATL Phase 1: element counter row table is too large "
+			 "(n_tuples=%d)", n_elements);
+
+	if ((Size) n_neighbors + 1 > MaxAllocSize / sizeof(int32))
+		elog(ERROR, "ATL Phase 1: neighbor counter row table is too large "
+			 "(n_tuples=%d)", n_neighbors);
+
+	AtlInitCounters(&acc->element_counters, (uint32) n_elements, m_e);
+	AtlInitCounters(&acc->neighbor_counters, (uint32) n_neighbors, m_n);
+
+	elog(INFO, "ATL Phase 1: bounded counters allocated "
+		 "(element rows=%d M=%d, neighbor rows=%d M=%d, %.1f MB / %.1f MB)",
+		 n_elements, m_e, n_neighbors, m_n,
+		 (double) ((Size) n_elements * (Size) m_e * sizeof(AtlSlot))
+		 / (1024.0 * 1024.0),
+		 (double) ((Size) n_neighbors * (Size) m_n * sizeof(AtlSlot))
+		 / (1024.0 * 1024.0));
 }
 
-/* Copy one row's non-empty slots, sorted by weight desc, at most K. */
-static int
-AtlExtractRow(const AtlCountersView *view, uint32 row, AtlSlot *out)
+/* ----------------------------------------------------------------
+ * AtlFreeAccumulator
+ *
+ * Free both bounded counter sets.  The accumulator itself is
+ * typically stack-allocated by the caller.
+ * ---------------------------------------------------------------- */
+void
+AtlFreeAccumulator(AtlAccumulator *acc)
+{
+	if (acc == NULL)
+		return;
+
+	AtlFreeCounters(&acc->element_counters);
+	AtlFreeCounters(&acc->neighbor_counters);
+}
+
+/* ==================================================================
+ * Dematerialized per-row top-K view
+ *
+ * The packing / refinement algorithms read a tuple's top-K partners
+ * and point weight straight from its bounded Space-Saving counter
+ * slots (AtlRowView below), so no temporary O(n * K) affinity
+ * matrix is ever materialized.
+ * ================================================================== */
+
+/* ----------------------------------------------------------------
+ * AtlExtractRowTopK
+ *
+ * Extract one tuple row's top-K (partner, weight) pairs directly
+ * from its bounded Space-Saving counter slots into the caller's
+ * scratch array.  The selection semantics:
+ *
+ *   - empty slots are skipped;
+ *   - at most Min(top_affinity, n_rows - 1) entries are retained,
+ *     chosen by the strict total order "weight descending, then
+ *     partner ID ascending" (AtlCompareAffinityQuality), so ties at
+ *     the capacity boundary break toward the smaller partner ID
+ *     deterministically;
+ *   - the result is returned in affinity-descending order (partner
+ *     ID ascending on ties), the order compare_affinity_desc sorts by.
+ *
+ * Returns the number of entries written to scratch (0 .. capacity).
+ *
+ * scratch must have room for counters->m_slots entries: all non-empty
+ * slots are collected and sorted before truncating to capacity.
+ * ---------------------------------------------------------------- */
+static uint32
+AtlExtractRowTopK(const AtlBoundedCounters *counters, uint32 row,
+				   int top_affinity, AtlAffinityEntry *scratch)
 {
 	const AtlSlot *slots;
-	int			n_slots;
-	int			n = 0;
+	int			n_row_slots;
+	uint32		capacity;
+	uint32		n = 0;
 
-	AtlCountersGetRow(view->counters, row, &slots, &n_slots);
+	if (top_affinity <= 0)
+		top_affinity = 20;
+	capacity = (uint32) Min(top_affinity, (int) counters->n_rows - 1);
 
-	for (int s = 0; s < n_slots; s++)
+	if (capacity == 0)
+		return 0;
+
+	/* CSR range after finalize, sparse block (with empty slots) before */
+	AtlCountersGetRow(counters, row, &slots, &n_row_slots);
+
+	for (int s = 0; s < n_row_slots; s++)
 	{
-		if (slots[s].partner != ATL_EMPTY_SLOT)
-			out[n++] = slots[s];
+		if (slots[s].partner == ATL_EMPTY_SLOT)
+			continue;
+
+		scratch[n].tuple_id = slots[s].partner;
+		scratch[n].affinity = slots[s].weight;
+		n++;
 	}
 
-	qsort(out, n, sizeof(AtlSlot), AtlCompareSlotDesc);
+	if (n > 1)
+		qsort(scratch, n, sizeof(AtlAffinityEntry), compare_affinity_desc);
 
-	if (n > view->top_affinity)
-		n = view->top_affinity;
-	return n;
+	return Min(n, capacity);
 }
+
+/*
+ * Per-row top-K cursor shared by packing and refinement.  SetRow
+ * re-extracts the row from its counter slots (through the memo
+ * below); lookups then address the current row's partners.
+ */
+typedef struct AtlRowView
+{
+	const AtlBoundedCounters *counters;
+	int			top_affinity;		/* K per row */
+
+	/* Extraction memo (see InitCounters).  The counters
+	 * are immutable while a consumer runs, so cached rows can never
+	 * go stale -- the memo only skips recomputation of a pure
+	 * function and never changes any decision. */
+	uint32		memo_len;			/* power of two */
+	uint32		row_len;			/* entries per memo row:
+									 * max(M, Min(K, n_rows - 1)) */
+	AtlAffinityEntry *memo_ents;	/* memo_len x row_len entries */
+	uint32	   *memo_tag;			/* row ID + 1; 0 = empty slot */
+	uint32	   *memo_n;				/* cached entry counts */
+
+	/* Current row state */
+	const AtlAffinityEntry *entries;	/* top-K, affinity descending */
+	uint32		n_entries;
+}			AtlRowView;
+
+/* Memo sizing cap: bounded constant memory, never proportional to N. */
+#define ATL_ROWVIEW_MEMO_MAX_BYTES (1024 * 1024)
+#define ATL_ROWVIEW_MEMO_MAX_ROWS 4096
 
 static void
-AtlViewInit(AtlCountersView *view, MemoryContext ctx, AtlCounters *counters,
-			int top_affinity)
+AtlRowViewInitCounters(AtlRowView *rv, const AtlBoundedCounters *counters,
+						int top_affinity)
 {
-	Size		row_bytes;
-	uint32		max_rows;
-	uint32		memo_len = 1;
+	uint32		capacity;
 
-	view->counters = counters;
-	view->top_affinity = top_affinity > 0 ? top_affinity : 1;
-	view->row_len = Max(counters->m_slots, view->top_affinity);
-	view->memo_len = 0;
-	view->memo = NULL;
-	view->memo_tag = NULL;
-	view->memo_n = NULL;
-	view->current = 0;
+	if (top_affinity <= 0)
+		top_affinity = 20;
+	capacity = (uint32) Min(top_affinity, (int) counters->n_rows - 1);
 
-	row_bytes = (Size) view->row_len * sizeof(AtlSlot);
-	max_rows = (uint32) Min((Size) ATL_MEMO_MAX_ROWS,
-							ATL_MEMO_MAX_BYTES / row_bytes);
-	max_rows = Min(max_rows, counters->n_rows);
-	while ((uint64) memo_len * 2 <= (uint64) max_rows)
-		memo_len *= 2;
+	rv->counters = counters;
+	rv->top_affinity = top_affinity;
+	rv->entries = NULL;
+	rv->n_entries = 0;
 
-	if (max_rows == 0)
+	/*
+	 * AtlExtractRowTopK collects every non-empty slot of a row
+	 * before truncating to capacity, so a memo row must cover a
+	 * full row of M slots (M >= K in every sane configuration, but
+	 * do not rely on it).
+	 *
+	 * Greedy packing re-scans the same ~scan_limit hot unplaced
+	 * candidates for every page it forms; a small direct-mapped
+	 * memo turns those repeat extractions into a tag check.  The
+	 * memo is capped at a constant budget (and at n_rows for small
+	 * tables), so it stays O(1) in the tuple count.
+	 */
+	rv->row_len = Max((uint32) counters->m_slots, capacity);
+
+	if (rv->row_len == 0 || counters->n_rows == 0)
+	{
+		rv->memo_len = 0;
+		rv->memo_ents = NULL;
+		rv->memo_tag = NULL;
+		rv->memo_n = NULL;
 		return;
+	}
 
-	view->memo_len = memo_len;
-	view->memo = (AtlSlot *) MemoryContextAlloc(ctx,
-												(Size) memo_len * row_bytes);
-	view->memo_tag = (uint32 *) MemoryContextAllocZero(ctx,
-													   (Size) memo_len * sizeof(uint32));
-	view->memo_n = (uint32 *) MemoryContextAlloc(ctx,
-												 (Size) memo_len * sizeof(uint32));
+	{
+		Size		row_bytes = (Size) rv->row_len * sizeof(AtlAffinityEntry);
+		uint32		max_rows = (uint32) Min((Size) ATL_ROWVIEW_MEMO_MAX_ROWS,
+											ATL_ROWVIEW_MEMO_MAX_BYTES / row_bytes);
+		uint32		memo_len = 1;
+
+		max_rows = Min(max_rows, counters->n_rows);
+		while (memo_len * 2 <= max_rows)
+			memo_len *= 2;
+
+		rv->memo_len = memo_len;
+		rv->memo_ents = (AtlAffinityEntry *)
+			palloc((Size) memo_len * row_bytes);
+		rv->memo_tag = (uint32 *) palloc0((Size) memo_len * sizeof(uint32));
+		rv->memo_n = (uint32 *) palloc((Size) memo_len * sizeof(uint32));
+	}
 }
 
+/* Release the extraction memo. */
 static void
-AtlViewBegin(void *ctx, uint32_t id)
+AtlRowViewFinish(AtlRowView *rv)
 {
-	AtlCountersView *view = (AtlCountersView *) ctx;
-	uint32		idx;
-
-	if (view->memo_len == 0 || id >= view->counters->n_rows)
-	{
-		view->current = UINT32_MAX;
-		return;
-	}
-
-	idx = id & (view->memo_len - 1);
-	if (view->memo_tag[idx] != id + 1)
-	{
-		view->memo_n[idx] = AtlExtractRow(view, id,
-										  &view->memo[(Size) idx * view->row_len]);
-		view->memo_tag[idx] = id + 1;
-	}
-	view->current = idx;
+	if (rv->memo_ents != NULL)
+		pfree(rv->memo_ents);
+	if (rv->memo_tag != NULL)
+		pfree(rv->memo_tag);
+	if (rv->memo_n != NULL)
+		pfree(rv->memo_n);
+	rv->memo_ents = NULL;
+	rv->memo_tag = NULL;
+	rv->memo_n = NULL;
+	rv->memo_len = 0;
+	rv->entries = NULL;
+	rv->n_entries = 0;
 }
 
+/* Point the view at row t; subsequent lookups address t's partners.
+ * The returned entry array stays valid until the next SetRow. */
+static void
+AtlRowViewSetRow(AtlRowView *rv, uint32 t)
+{
+	uint32		idx = t & (rv->memo_len - 1);
+	AtlAffinityEntry *row_ents =
+	&rv->memo_ents[(Size) idx * rv->row_len];
+
+	if (rv->memo_tag[idx] != t + 1)
+	{
+		rv->memo_n[idx] = AtlExtractRowTopK(rv->counters, t,
+											 rv->top_affinity, row_ents);
+		rv->memo_tag[idx] = t + 1;
+	}
+
+	rv->entries = row_ents;
+	rv->n_entries = rv->memo_n[idx];
+}
+
+/* ----------------------------------------------------------------
+ * AtlRowViewLookup
+ *
+ * Look up A(t, partner) where t is the view's current row: the
+ * partner's weight when it is in t's retained top-K, else 0.0f.
+ * Entries are sorted by affinity descending, so this is an O(K)
+ * linear scan.
+ * ---------------------------------------------------------------- */
 static float
-AtlViewLookup(void *ctx, uint32_t partner)
+AtlRowViewLookup(const AtlRowView *rv, uint32 partner)
 {
-	AtlCountersView *view = (AtlCountersView *) ctx;
-	uint32		idx = view->current;
-
-	if (view->memo_len == 0 || idx == UINT32_MAX)
-		return 0.0f;
-
+	for (uint32 i = 0; i < rv->n_entries; i++)
 	{
-		AtlSlot    *row = &view->memo[(Size) idx * view->row_len];
-		uint32		n = view->memo_n[idx];
-
-		for (uint32 i = 0; i < n; i++)
-		{
-			if (row[i].partner == partner)
-				return row[i].weight;
-		}
+		if (rv->entries[i].tuple_id == partner)
+			return rv->entries[i].affinity;
 	}
-
 	return 0.0f;
 }
 
-static int
-AtlViewTopK(void *ctx, uint32_t id, uint32_t *out, int max)
-{
-	AtlCountersView *view = (AtlCountersView *) ctx;
-	uint32		idx;
-	AtlSlot    *row;
-	uint32		n;
-	int			copied = 0;
-
-	AtlViewBegin(ctx, id);
-	if (view->memo_len == 0 || view->current == UINT32_MAX)
-		return 0;
-
-	idx = view->current;
-	row = &view->memo[(Size) idx * view->row_len];
-	n = view->memo_n[idx];
-
-	for (uint32 i = 0; i < n && copied < max; i++)
-		out[copied++] = row[i].partner;
-	return copied;
-}
-
-static float
-AtlViewWeight(void *ctx, uint32_t id)
-{
-	AtlCountersView *view = (AtlCountersView *) ctx;
-	const AtlSlot *slots;
-	int			n_slots;
-
-	if (id >= view->counters->n_rows)
-		return 0.0f;
-
-	{
-		/* volatile keeps the summation order fixed across builds */
-		volatile float weight = 0.0f;
-
-		AtlCountersGetRow(view->counters, id, &slots, &n_slots);
-
-		for (int s = 0; s < n_slots; s++)
-		{
-			if (slots[s].partner != ATL_EMPTY_SLOT)
-				weight = weight + slots[s].weight;
-		}
-		return weight;
-	}
-}
-
-static double
-AtlViewRandom(void *ctx)
-{
-	(void) ctx;
-	return RandomDouble();
-}
-
-static void *
-AtlPalloc(void *ctx, size_t size)
-{
-	(void) ctx;
-
-	/* the packing and assembly arrays exceed 1 GB at 100M tuples */
-	if (size > MaxAllocSize)
-		return MemoryContextAllocHuge(CurrentMemoryContext, size);
-	return palloc(size);
-}
-
-static void
-AtlPfree(void *ctx, void *ptr)
-{
-	(void) ctx;
-	pfree(ptr);
-}
-
-/* ----------------------------------------------------------------
- * On-disk search used for trace collection (mirrors hnswscan.c)
- * ---------------------------------------------------------------- */
-
-static double
-AtlDistance(Datum a, Datum b, HnswSupport *support)
-{
-	return DatumGetFloat8(FunctionCall2Coll(support->procinfo,
-											support->collation, a, b));
-}
-
-static void
-AtlRecordTrace(AtlQueryTrace *trace, uint32 id, uint8 type, uint8 layer)
-{
-	if (trace->nentries >= trace->max_entries)
-	{
-		trace->max_entries *= 2;
-		trace->entries = (AtlTraceEntry *)
-			repalloc(trace->entries,
-					 (Size) trace->max_entries * sizeof(AtlTraceEntry));
-	}
-
-	trace->entries[trace->nentries].tuple_id = id;
-	trace->entries[trace->nentries].type = type;
-	trace->entries[trace->nentries].layer = layer;
-	trace->entries[trace->nentries].padding = 0;
-	trace->nentries++;
-}
-
-static HnswElement
-AtlMakeElement(BlockNumber blkno, OffsetNumber offno, uint8 level,
-			   uint8 version, BlockNumber neighborPage,
-			   OffsetNumber neighborOffno)
-{
-	HnswElement e = HnswInitElementFromBlock(blkno, offno);
-
-	e->level = level;
-	e->deleted = 0;
-	e->version = version;
-	e->neighborPage = neighborPage;
-	e->neighborOffno = neighborOffno;
-	e->heaptidsLength = 0;
-	return e;
-}
-
-static int
-AtlCompareNearest(const pairingheap_node *a, const pairingheap_node *b,
-				  void *arg)
-{
-	(void) arg;
-	if (HnswGetSearchCandidateConst(c_node, a)->distance >
-		HnswGetSearchCandidateConst(c_node, b)->distance)
-		return -1;
-
-	return 0;
-}
-
-static int
-AtlCompareFurthest(const pairingheap_node *a, const pairingheap_node *b,
-				   void *arg)
-{
-	(void) arg;
-	if (HnswGetSearchCandidateConst(w_node, a)->distance <
-		HnswGetSearchCandidateConst(w_node, b)->distance)
-		return -1;
-
-	if (HnswGetSearchCandidateConst(w_node, a)->distance >
-		HnswGetSearchCandidateConst(w_node, b)->distance)
-		return 1;
-
-	return 0;
-}
-
-static HnswSearchCandidate *
-AtlInitCandidate(HnswElement element, double distance)
-{
-	char	   *base = NULL;
-	HnswSearchCandidate *sc = palloc(sizeof(HnswSearchCandidate));
-
-	HnswPtrStore(base, sc->element, element);
-	sc->distance = distance;
-	return sc;
-}
-
-static HnswSearchCandidate *
-AtlEntryCandidate(Relation index, ForkNumber forkNum, HnswElement entryPoint,
-				  HnswQuery *q, HnswSupport *support, AtlMaps *maps,
-				  AtlQueryTrace *trace, uint64 *element_accesses)
-{
-	Buffer		buf;
-	Page		page;
-	HnswElementTuple etup;
-	double		distance;
-	HnswSearchCandidate *sc;
-
-	buf = ReadBufferExtended(index, forkNum, entryPoint->blkno, RBM_NORMAL, NULL);
-	LockBuffer(buf, BUFFER_LOCK_SHARE);
-	page = BufferGetPage(buf);
-
-	etup = (HnswElementTuple) PageGetItem(page,
-										  PageGetItemId(page, entryPoint->offno));
-	if (!HnswIsElementTuple(etup))
-	{
-		UnlockReleaseBuffer(buf);
-		elog(ERROR, "ATL repack: entry point (%u,%u) is not an ElementTuple",
-			 entryPoint->blkno, entryPoint->offno);
-	}
-
-	distance = AtlDistance(q->value, PointerGetDatum(&etup->data), support);
-
-	{
-		uint8		entryLevel = etup->level;
-		uint8		entryVersion = etup->version;
-		BlockNumber entryNeighborPage = ItemPointerGetBlockNumber(&etup->neighbortid);
-		OffsetNumber entryNeighborOffno = ItemPointerGetOffsetNumber(&etup->neighbortid);
-
-		UnlockReleaseBuffer(buf);
-
-		AtlRecordTrace(trace,
-					   AtlLocate(maps, entryPoint->blkno, entryPoint->offno,
-								 HNSW_ELEMENT_TUPLE_TYPE, "entry point"),
-					   HNSW_ELEMENT_TUPLE_TYPE, entryPoint->level);
-		(*element_accesses)++;
-
-		entryPoint->level = entryLevel;
-		entryPoint->version = entryVersion;
-		entryPoint->neighborPage = entryNeighborPage;
-		entryPoint->neighborOffno = entryNeighborOffno;
-	}
-
-	sc = AtlInitCandidate(entryPoint, distance);
-	return sc;
-}
-
 /*
- * PrefetchBuffer cannot be used while data files are opened with
- * O_DIRECT (debug_io_direct=data): mdprefetch asserts that
- * IO_DIRECT_DATA is clear, and its posix_fadvise(WILLNEED) readahead
- * fills the OS page cache that the O_DIRECT reads then bypass.
+ * point_weights[t] equivalent: the sum over the row's monitored
+ * (non-empty) slots, accumulated in slot order.
+ *
+ * The accumulator is volatile because the build runs with
+ * -fassociative-math, under which the compiler may reassociate (and
+ * vectorize) a float reduction, changing the sum in its last ulp and
+ * with it the sorted[] tie order in packing.  The volatile forces
+ * the same sequential order in every build.
  */
-static bool
-AtlPrefetchAllowed(void)
-{
-#if PG_VERSION_NUM >= 160000
-	return (io_direct_flags & IO_DIRECT_DATA) == 0;
-#else
-	return true;
-#endif
-}
-
-static List *
-AtlSearchLayer(Relation index, ForkNumber forkNum, HnswQuery *q, List *ep,
-			   int ef, int lc, HnswSupport *support, int m, AtlMaps *maps,
-			   AtlQueryTrace *trace, uint64 *element_accesses,
-			   uint64 *neighbor_accesses)
-{
-	List	   *w = NIL;
-	pairingheap *C = pairingheap_allocate(AtlCompareNearest, NULL);
-	pairingheap *W = pairingheap_allocate(AtlCompareFurthest, NULL);
-	int			wlen = 0;
-	visited_hash vh;
-	visited_hash *v = &vh;
-	ListCell   *cell;
-	int			lm = HnswGetLayerM(m, lc);
-	HnswUnvisited *unvisited = palloc(lm * sizeof(HnswUnvisited));
-	int			unvisitedLength;
-
-	v->tids = tidhash_create(CurrentMemoryContext, ef * m * 2, NULL);
-
-	foreach(cell, ep)
-	{
-		char	   *base = NULL;
-		HnswSearchCandidate *sc = (HnswSearchCandidate *) lfirst(cell);
-		HnswElement element = HnswPtrAccess(base, sc->element);
-		ItemPointerData indextid;
-		bool		found;
-
-		ItemPointerSet(&indextid, element->blkno, element->offno);
-		tidhash_insert(v->tids, indextid, &found);
-
-		pairingheap_add(C, &sc->c_node);
-		pairingheap_add(W, &sc->w_node);
-		wlen++;
-	}
-
-	while (!pairingheap_is_empty(C))
-	{
-		HnswSearchCandidate *c;
-		HnswSearchCandidate *f;
-		char	   *base = NULL;
-		HnswElement cElement;
-		ItemPointerData indextids[HNSW_MAX_M * 2];
-		bool		tidsLoaded;
-
-		c = HnswGetSearchCandidate(c_node, pairingheap_remove_first(C));
-
-		f = HnswGetSearchCandidate(w_node, pairingheap_first(W));
-		if (c->distance > f->distance)
-			break;
-
-		cElement = HnswPtrAccess(base, c->element);
-
-		/* NeighborTuple access (recorded even if the version check fails,
-		 * because the page read happens unconditionally) */
-		tidsLoaded = HnswLoadNeighborTids(cElement, indextids, index, m, lm, lc);
-		AtlRecordTrace(trace,
-					   AtlLocate(maps, cElement->neighborPage,
-								 cElement->neighborOffno,
-								 HNSW_NEIGHBOR_TUPLE_TYPE,
-								 "neighbor tuple"),
-					   HNSW_NEIGHBOR_TUPLE_TYPE, (uint8) lc);
-		(*neighbor_accesses)++;
-
-		if (!tidsLoaded)
-			continue;
-
-		unvisitedLength = 0;
-		for (int i = 0; i < lm; i++)
-		{
-			ItemPointer indextid = &indextids[i];
-			bool		found;
-
-			if (!ItemPointerIsValid(indextid))
-				break;
-
-			tidhash_insert(v->tids, *indextid, &found);
-			if (!found)
-				unvisited[unvisitedLength++].indextid = *indextid;
-		}
-
-		/* Layer-0 prefetch of the neighbor ElementTuple pages */
-		if (lc == 0 && AtlPrefetchAllowed())
-		{
-			for (int i = 0; i < unvisitedLength; i++)
-				PrefetchBuffer(index, forkNum,
-							   ItemPointerGetBlockNumber(&unvisited[i].indextid));
-		}
-
-		for (int i = 0; i < unvisitedLength; i++)
-		{
-			BlockNumber blkno = ItemPointerGetBlockNumber(&unvisited[i].indextid);
-			OffsetNumber offno = ItemPointerGetOffsetNumber(&unvisited[i].indextid);
-			bool		alwaysAdd = wlen < ef;
-			Buffer		buf;
-			Page		page;
-			HnswElementTuple etup;
-			HnswElement eElement;
-			double		eDistance;
-
-			f = HnswGetSearchCandidate(w_node, pairingheap_first(W));
-
-			buf = ReadBufferExtended(index, forkNum, blkno, RBM_NORMAL, NULL);
-			LockBuffer(buf, BUFFER_LOCK_SHARE);
-			page = BufferGetPage(buf);
-
-			etup = (HnswElementTuple) PageGetItem(page,
-												  PageGetItemId(page, offno));
-			if (!HnswIsElementTuple(etup))
-			{
-				UnlockReleaseBuffer(buf);
-				elog(ERROR, "ATL repack: neighbor reference (%u,%u) is not an ElementTuple",
-					 blkno, offno);
-			}
-
-			eDistance = AtlDistance(q->value, PointerGetDatum(&etup->data),
-									support);
-
-			{
-				uint8		eLevel = etup->level;
-				uint8		eVersion = etup->version;
-				BlockNumber eNeighborPage = ItemPointerGetBlockNumber(&etup->neighbortid);
-				OffsetNumber eNeighborOffno = ItemPointerGetOffsetNumber(&etup->neighbortid);
-
-				UnlockReleaseBuffer(buf);
-
-				AtlRecordTrace(trace,
-							   AtlLocate(maps, blkno, offno,
-										 HNSW_ELEMENT_TUPLE_TYPE,
-										 "neighbor element"),
-							   HNSW_ELEMENT_TUPLE_TYPE, (uint8) lc);
-				(*element_accesses)++;
-
-				if (!(eDistance < f->distance || alwaysAdd))
-					continue;
-				if (eLevel < lc)
-					continue;
-
-				eElement = AtlMakeElement(blkno, offno, eLevel, eVersion,
-										  eNeighborPage, eNeighborOffno);
-			}
-
-			{
-				HnswSearchCandidate *e = AtlInitCandidate(eElement, eDistance);
-
-				pairingheap_add(C, &e->c_node);
-				pairingheap_add(W, &e->w_node);
-			}
-
-			wlen++;
-			if (wlen > ef)
-				pairingheap_remove_first(W);
-		}
-	}
-
-	while (!pairingheap_is_empty(W))
-	{
-		HnswSearchCandidate *sc;
-
-		sc = HnswGetSearchCandidate(w_node, pairingheap_remove_first(W));
-		w = lappend(w, sc);
-	}
-
-	pfree(unvisited);
-	return w;
-}
-
-static void
-AtlTraceQuery(Relation index, ForkNumber forkNum, uint32 query_id,
-			  AtlMaps *maps, HnswSupport *support, int m, int ef_search,
-			  AtlAccumulator *acc, uint64 *element_accesses,
-			  uint64 *neighbor_accesses)
-{
-	HnswQuery	q;
-	HnswElement entryPoint;
-	List	   *ep;
-	AtlQueryTrace trace;
-	Buffer		buf;
-	Page		page;
-	HnswElementTuple etup;
-	Datum		value;
-	AtlTupleRef loc = maps->loc[query_id];
-
-	buf = ReadBufferExtended(index, forkNum, loc.blkno, RBM_NORMAL, NULL);
-	LockBuffer(buf, BUFFER_LOCK_SHARE);
-	page = BufferGetPage(buf);
-
-	etup = (HnswElementTuple) PageGetItem(page, PageGetItemId(page, loc.offno));
-	if (!HnswIsElementTuple(etup))
-	{
-		UnlockReleaseBuffer(buf);
-		elog(ERROR, "ATL repack: sample (%u,%u) is not an ElementTuple",
-			 loc.blkno, loc.offno);
-	}
-
-	value = datumCopy(PointerGetDatum(&etup->data), false, -1);
-	UnlockReleaseBuffer(buf);
-
-	q.value = value;
-
-	entryPoint = HnswGetEntryPoint(index);
-	if (entryPoint == NULL)
-	{
-		pfree(DatumGetPointer(value));
-		elog(WARNING, "ATL repack: index has no entry point, skipping sample");
-		return;
-	}
-
-	trace.nentries = 0;
-	trace.max_entries = ATL_TRACE_INIT;
-	trace.entries = (AtlTraceEntry *)
-		palloc((Size) trace.max_entries * sizeof(AtlTraceEntry));
-
-	ep = list_make1(AtlEntryCandidate(index, forkNum, entryPoint, &q,
-									  support, maps, &trace,
-									  element_accesses));
-
-	for (int lc = entryPoint->level; lc >= 1; lc--)
-	{
-		List	   *next;
-
-		next = AtlSearchLayer(index, forkNum, &q, ep, 1, lc, support, m,
-							  maps, &trace, element_accesses,
-							  neighbor_accesses);
-		ep = next;
-	}
-
-	(void) AtlSearchLayer(index, forkNum, &q, ep, ef_search, 0, support, m,
-						  maps, &trace, element_accesses, neighbor_accesses);
-
-	AtlFoldTrace(acc, &trace);
-}
-
-/* ----------------------------------------------------------------
- * Convergence early stop over the unified counters
- * ---------------------------------------------------------------- */
-
-typedef struct AtlConvergence
-{
-	uint32		n_rows;
-	uint32	   *rows;
-	int			topk;
-	AtlSlot    *slot_scratch;
-	uint32	   *curr;
-	uint32	   *prev;
-	int		   *prev_lens;
-	bool		has_prev;
-	double		last_avg;
-	int			streak;
-}			AtlConvergence;
-
-static int
-AtlTopKPartners(const AtlCounters *counters, uint32 row, int topk,
-				AtlSlot *scratch, uint32 *out)
+static float
+AtlRowViewRowWeight(const AtlRowView *rv, uint32 t)
 {
 	const AtlSlot *slots;
-	int			n_slots;
-	int			n = 0;
+	int			n_row_slots;
+	volatile float weight = 0.0f;
 
-	AtlCountersGetRow(counters, row, &slots, &n_slots);
+	/* CSR range after finalize, sparse block before; both preserve
+	 * slot order, so the sequential sum is identical */
+	AtlCountersGetRow(rv->counters, t, &slots, &n_row_slots);
 
-	/* empty slots are dropped before the sort: their weight is NaN */
-	for (int s = 0; s < n_slots; s++)
+	for (int s = 0; s < n_row_slots; s++)
 	{
 		if (slots[s].partner != ATL_EMPTY_SLOT)
-			scratch[n++] = slots[s];
+			weight = weight + slots[s].weight;
 	}
-
-	qsort(scratch, n, sizeof(AtlSlot), AtlCompareSlotDesc);
-
-	if (n > topk)
-		n = topk;
-	for (int s = 0; s < n; s++)
-		out[s] = scratch[s].partner;
-
-	return n;
+	return weight;
 }
 
-static double
-AtlJaccard(const uint32 *a, int na, const uint32 *b, int nb)
+/* ==================================================================
+ * Phase 3: Greedy Seed-and-Grow Packing
+ *
+ * Implements Algorithm 3 from the design document (Section 3.4):
+ *   1. Sort all tuples by point_weight descending
+ *   2. Iteratively select seed tuples (deterministic or softmax-sampled)
+ *   3. Grow each page by greedily adding the candidate with the highest
+ *      total affinity to current page members
+ *   4. Remaining zero-affinity tuples each get their own page
+ *
+ * Output:
+ *   page_assignment[t] = page_id for each tuple t
+ *   pages[] = array of AtlPage pointers
+ *   n_pages = total page count
+ * ================================================================== */
+
+/* Temporary struct for sorting tuples by point_weight */
+typedef struct
 {
-	int			inter = 0;
+	uint32		tuple_id;
+	float		weight;
+}			AtlWeightedTuple;
 
-	if (na == 0 && nb == 0)
-		return 1.0;
+/*
+ * Remaining tuples in sorted-position order.
+ *
+ * Positions [0, zero_start) are the positive-weight tuples and use an
+ * array-backed doubly linked list (nodes are only removed, so it gives
+ * O(1) access to the first tuple, O(L) traversal of the first L tuples,
+ * and O(1) removal by position).
+ *
+ * Positions [zero_start, n_positions) are the zero-weight tail.  D8: they
+ * get no list nodes at all -- their order in the list is simply the
+ * ascending sorted position (the qsort result), minus the handful of
+ * zero-weight tuples that were picked as softmax seeds before the zero
+ * branch fired (tracked in zero_removed).  At 100M zero_start is ~0.4%
+ * of N, so the per-node arrays shrink from 3 x N to 2 x zero_start; the
+ * removal bitmap costs N-zero_start bits.
+ */
+typedef struct
+{
+	uint32		n_positions;	/* N: total sorted positions */
+	uint32		head;			/* first live sorted position */
+	uint32		zero_start;		/* first zero-weight sorted position */
+	uint32	   *next;			/* [zero_start]: next live positive or
+								 * ATL_NO_POSITION (tail follows) */
+	uint32	   *prev;			/* [zero_start]: previous live positive */
+	uint32	   *zero_removed;	/* bitmap of removed zero-tail positions */
+	uint32		zero_removed_words; /* words in zero_removed */
+	int			count;			/* live positions (positive + zero) */
+}			AtlUnplacedList;
 
-	for (int i = 0; i < na; i++)
-		for (int j = 0; j < nb; j++)
-			if (a[i] == b[j])
-			{
-				inter++;
-				break;
-			}
+#define ATL_NO_POSITION PG_UINT32_MAX
 
-	return (double) inter / (double) (na + nb - inter);
+/* Comparison function for sorting by weight descending */
+static int
+compare_weighted_desc(const void *a, const void *b)
+{
+	const AtlWeightedTuple *wa = (const AtlWeightedTuple *) a;
+	const AtlWeightedTuple *wb = (const AtlWeightedTuple *) b;
+
+	if (wa->weight > wb->weight)
+		return -1;
+	if (wa->weight < wb->weight)
+		return 1;
+	return 0;
 }
 
-static void
-AtlConvInit(AtlConvergence *cv, AtlAccumulator *acc)
+/* Number of 32-bit words needed for n bits */
+#define ATL_BITMAP_WORDS(n) \
+	(((uint32) (n) + 31u) / 32u)
+
+static inline bool
+AtlZeroPositionRemoved(const AtlUnplacedList *unplaced, uint32 position)
 {
-	memset(cv, 0, sizeof(*cv));
-	cv->last_avg = -1.0;
-	cv->topk = Max(atl_top_affinity, 1);
+	uint32		bit = position - unplaced->zero_start;
 
-	cv->n_rows = Min((uint32) ATL_CONV_ROWS, acc->n_tuples);
-	if (cv->n_rows == 0)
-		return;
-
-	cv->rows = (uint32 *) palloc((Size) cv->n_rows * sizeof(uint32));
-	cv->prev = (uint32 *) palloc0((Size) cv->n_rows * cv->topk * sizeof(uint32));
-	cv->prev_lens = (int *) palloc0((Size) cv->n_rows * sizeof(int));
-	cv->slot_scratch = (AtlSlot *)
-		palloc((Size) acc->counters.m_slots * sizeof(AtlSlot));
-	cv->curr = (uint32 *) palloc((Size) cv->topk * sizeof(uint32));
-
-	for (uint32 i = 0; i < cv->n_rows; i++)
-		cv->rows[i] = (uint32) (RandomDouble() * acc->n_tuples);
-
-	elog(INFO, "ATL repack: convergence watch on %u fixed rows (K=%d)",
-		 cv->n_rows, cv->topk);
+	return (unplaced->zero_removed[bit >> 5] & (1u << (bit & 31))) != 0;
 }
 
-static void
-AtlConvFree(AtlConvergence *cv)
+/* First live zero-tail position at or after `position` (or NO_POSITION). */
+static uint32
+AtlFirstLiveZero(const AtlUnplacedList *unplaced, uint32 position)
 {
-	if (cv->rows != NULL)
-		pfree(cv->rows);
-	if (cv->prev != NULL)
-		pfree(cv->prev);
-	if (cv->prev_lens != NULL)
-		pfree(cv->prev_lens);
-	if (cv->slot_scratch != NULL)
-		pfree(cv->slot_scratch);
-	if (cv->curr != NULL)
-		pfree(cv->curr);
-}
-
-static bool
-AtlConvCheck(AtlConvergence *cv, AtlAccumulator *acc)
-{
-	double		sum = 0.0;
-	int			n_compared = 0;
-
-	if (cv->n_rows == 0)
-		return false;
-
-	for (uint32 r = 0; r < cv->n_rows; r++)
+	for (; position < unplaced->n_positions; position++)
 	{
-		int			len;
-
-		if (cv->rows[r] >= acc->n_tuples)
-			continue;
-
-		len = AtlTopKPartners(&acc->counters, cv->rows[r], cv->topk,
-							  cv->slot_scratch, cv->curr);
-
-		if (cv->has_prev)
-		{
-			sum += AtlJaccard(cv->curr, len, &cv->prev[(Size) r * cv->topk],
-							  cv->prev_lens[r]);
-			n_compared++;
-		}
-
-		memcpy(&cv->prev[(Size) r * cv->topk], cv->curr,
-			   (Size) len * sizeof(uint32));
-		cv->prev_lens[r] = len;
+		if (!AtlZeroPositionRemoved(unplaced, position))
+			return position;
 	}
-
-	if (!cv->has_prev)
-	{
-		cv->has_prev = true;
-		return false;
-	}
-
-	cv->last_avg = n_compared > 0 ? sum / (double) n_compared : 1.0;
-	if (cv->last_avg >= ATL_CONV_JACCARD)
-		cv->streak++;
-	else
-		cv->streak = 0;
-
-	return cv->streak >= ATL_CONV_STREAK;
-}
-
-/* ----------------------------------------------------------------
- * Stage 3: unified packing over byte-capacity pages, then the
- * size-neutral page assembly
- * ---------------------------------------------------------------- */
-
-typedef struct AtlPacking
-{
-	AtlPackResult pack;			/* final write order + page plan (assembly output) */
-	AtlAssembleResult assembly;	/* assembly statistics */
-	size_t	   *sizes;			/* n_tuples sizes incl. ItemIdData */
-	size_t		page_capacity;
-	int			nominal_k;
-	uint32		m_slots;
-	Size		budget;
-	uint32		logical_pages;	/* pages of the packing before assembly */
-	float		logical_ls;		/* LS of the packing before assembly */
-}			AtlPacking;
-
-static Size
-AtlPageCapacity(void)
-{
-	return (Size) BLCKSZ - MAXALIGN(SizeOfPageHeaderData) -
-		MAXALIGN(sizeof(HnswPageOpaqueData));
-}
-
-static void
-AtlRunPacking(HnswBuildState *buildstate, AtlMaps *maps,
-			  AtlAccumulator *acc, AtlConfig *cfg, AtlPacking *packing,
-			  Size *peak_mem)
-{
-	AtlCountersView view;
-	AtlRowView	rv;
-	AtlPackOptions opts;
-	AtlAssembleOptions aopts;
-	AtlAssembleResult ares;
-	AtlAllocator alloc;
-	Relation	index = buildstate->index;
-	char		err[256];
-	int			rc;
-	float		ls;
-	float		ls_final;
-	uint32		target_pages;
-	instr_time	start;
-	instr_time	asm_start;
-
-	INSTR_TIME_SET_CURRENT(start);
-
-	packing->sizes = (size_t *) AtlAllocArray(maps->n_tuples, sizeof(size_t));
-	for (uint32 id = 0; id < maps->n_tuples; id++)
-		/* PageAddItem rounds the tuple length up to MAXALIGN, then adds
-		 * one line pointer; mirror that exactly in the byte plan. */
-		packing->sizes[id] = (size_t) MAXALIGN(maps->len[id]) +
-			sizeof(ItemIdData);
-
-	packing->page_capacity = AtlPageCapacity();
-	packing->nominal_k = (int) ((double) packing->page_capacity *
-								(double) maps->n_tuples /
-								(double) (maps->element_bytes + maps->neighbor_bytes));
-	if (packing->nominal_k < 1)
-		packing->nominal_k = 1;
-
-	AtlViewInit(&view, buildstate->atl_context, &acc->counters,
-				cfg->top_affinity);
-
-	rv.weight = AtlViewWeight;
-	rv.begin = AtlViewBegin;
-	rv.lookup = AtlViewLookup;
-	rv.topk = AtlViewTopK;
-	rv.random = AtlViewRandom;
-	rv.ctx = &view;
-
-	alloc.alloc = AtlPalloc;
-	alloc.free = AtlPfree;
-	alloc.ctx = NULL;
-
-	memset(&opts, 0, sizeof(opts));
-	opts.n_tuples = maps->n_tuples;
-	opts.tuple_sizes = packing->sizes;
-	opts.page_capacity = packing->page_capacity;
-	opts.seed_softmax = cfg->seed_softmax;
-	opts.refine_iterations = cfg->refine_iterations;
-	opts.top_affinity = cfg->top_affinity;
-
-	rc = atl_pack(&alloc, &rv, &opts, &packing->pack, err, sizeof(err));
-	if (rc != ATL_OK)
-		elog(ERROR, "ATL repack: packing failed: %s", err);
-
-	/* The locality score is diagnostic only and costs O(n * K) row
-	 * reads; hnsw.atl_locality_score turns it on (off by default). */
-	ls = atl_locality_score_enabled
-		? atl_locality_score(&rv, packing->pack.page_assignment,
-							 maps->n_tuples, cfg->top_affinity)
-		: 0.0f;
-	packing->logical_pages = packing->pack.n_pages;
-	packing->logical_ls = ls;
-
-	elog(INFO, "ATL repack: packed %u tuples into %u logical pages "
-		 "(capacity %zu B, nominal K=%d, LS=%.2f, refine moves=%u/%d rounds) "
-		 "in %.3f ms",
-		 maps->n_tuples, packing->pack.n_pages, packing->page_capacity,
-		 packing->nominal_k, (double) ls,
-		 packing->pack.n_refine_moves, packing->pack.refine_rounds,
-		 AtlElapsedMs(start));
-
-	/*
-	 * Size-neutral assembly: the new layout gets exactly as many data
-	 * pages as the vanilla index it replaces, so the index size (and
-	 * with it the buffer share of a fixed-size cache) does not change.
-	 */
-	INSTR_TIME_SET_CURRENT(asm_start);
-	target_pages = RelationGetNumberOfBlocksInFork(index, buildstate->forkNum) -
-		HNSW_HEAD_BLKNO;
-
-	memset(&aopts, 0, sizeof(aopts));
-	aopts.n_tuples = maps->n_tuples;
-	aopts.tuple_sizes = packing->sizes;
-	aopts.page_capacity = packing->page_capacity;
-	aopts.pack_order = packing->pack.order;
-	aopts.pack_page_start = packing->pack.page_start;
-	aopts.n_pack_pages = packing->pack.n_pages;
-	aopts.target_pages = target_pages;
-
-	rc = atl_assemble(&alloc, &rv, &aopts, &ares, err, sizeof(err));
-	if (rc != ATL_OK)
-		elog(ERROR, "ATL repack: page assembly failed: %s", err);
-
-	ls_final = atl_locality_score_enabled
-		? atl_locality_score(&rv, ares.page_assignment,
-							 maps->n_tuples, cfg->top_affinity)
-		: 0.0f;
-
-	elog(INFO, "ATL repack: assembled %u tuples into %u pages "
-		 "(target %u = vanilla data pages): groups=%u free=%u budget=%zu B, "
-		 "peeled=%u resplits=%u evictions=%u underfilled=%u, "
-		 "LS logical=%.2f physical=%.2f, in %.3f ms",
-		 maps->n_tuples, ares.n_pages, target_pages,
-		 ares.n_groups, ares.n_free, ares.budget,
-		 ares.n_splits, ares.n_resplits, ares.n_evictions, ares.n_underfilled,
-		 (double) ls, (double) ls_final, AtlElapsedMs(asm_start));
-
-	packing->assembly = ares;
-
-	/* the assembly output replaces the packing's page plan */
-	atl_pack_result_free(&alloc, &packing->pack);
-	memset(&packing->pack, 0, sizeof(packing->pack));
-	packing->pack.order = ares.order;
-	packing->pack.page_assignment = ares.page_assignment;
-	packing->pack.page_start = ares.page_start;
-	packing->pack.page_used = ares.page_used;
-	packing->pack.n_pages = ares.n_pages;
-	packing->pack.n_tuples = ares.n_tuples;
-
-	/* Drop the temp view memo before the stage-3 budget check */
-	if (view.memo != NULL)
-		pfree(view.memo);
-	if (view.memo_tag != NULL)
-		pfree(view.memo_tag);
-	if (view.memo_n != NULL)
-		pfree(view.memo_n);
-
-	/* page_assignment is not needed by stage 4 */
-	if (packing->pack.page_assignment != NULL)
-	{
-		AtlPfree(NULL, packing->pack.page_assignment);
-		packing->pack.page_assignment = NULL;
-	}
-}
-
-/* ----------------------------------------------------------------
- * Stage 4: in-place rewrite
- * ---------------------------------------------------------------- */
-
-typedef struct AtlRewritePlan
-{
-	AtlTupleRef *new_loc;		/* id -> new location */
-	uint16	   *page_count;		/* tuples per new page */
-	uint32	   *page_start;		/* first order position per new page */
-	size_t	   *page_used;
-	uint32		n_pages;
-	BlockNumber	old_nblocks;
-}			AtlRewritePlan;
-
-/* FNV-1a 64 over bytes -- deterministic spot-check fingerprint */
-#define ATL_FNV_BASIS UINT64CONST(14695981039346656037)
-
-static uint64
-AtlHashBytes(uint64 h, const Pointer p, Size len)
-{
-	for (Size i = 0; i < len; i++)
-	{
-		h ^= (uint64) (unsigned char) p[i];
-		h *= UINT64CONST(1099511628211);
-	}
-	return h;
-}
-
-typedef struct AtlSpots
-{
-	int			n;
-	uint32		pos[100];
-	uint64		hash[100];
-}			AtlSpots;
-
-static void
-AtlPickSpots(AtlSpots *spots, uint32 n_tuples)
-{
-	spots->n = Min(100, (int) n_tuples);
-	for (int i = 0; i < spots->n; i++)
-	{
-		spots->pos[i] = (uint32) (((uint64) i * n_tuples) /
-								  (uint64) spots->n);
-		spots->hash[i] = 0;
-	}
-}
-
-static uint64
-AtlTupleFingerprint(const AtlMaps *maps, uint32 id, Pointer tup, Size len)
-{
-	uint64		h = ATL_FNV_BASIS;
-
-	if (maps->type[id] == HNSW_ELEMENT_TUPLE_TYPE)
-	{
-		Size		skip = offsetof(HnswElementTupleData, neighbortid) +
-			sizeof(ItemPointerData);
-
-		if (len <= skip)
-			return AtlHashBytes(h, tup, len);
-
-		h = AtlHashBytes(h, tup, offsetof(HnswElementTupleData, neighbortid));
-		h = AtlHashBytes(h, (char *) tup + skip, len - skip);
-	}
-	else
-		h = AtlHashBytes(h, tup, len);
-
-	return h;
-}
-
-/* Remap one old in-tuple pointer to its new location. */
-static void
-AtlRemapTid(ItemPointer tid, AtlMaps *maps, AtlTupleRef *new_loc,
-			uint8 expected_type, const char *what)
-{
-	BlockNumber	blkno;
-	OffsetNumber offno;
-	uint32		id;
-
-	if (!ItemPointerIsValid(tid))
-		elog(ERROR, "ATL repack: invalid %s pointer during rewrite", what);
-
-	blkno = ItemPointerGetBlockNumber(tid);
-	offno = ItemPointerGetOffsetNumber(tid);
-	id = AtlLocate(maps, blkno, offno, expected_type, what);
-	ItemPointerSet(tid, new_loc[id].blkno, new_loc[id].offno);
-}
-
-static void
-AtlPlanNewLayout(HnswBuildState *buildstate, AtlMaps *maps,
-				 AtlPacking *packing, AtlRewritePlan *plan, Size *peak_mem,
-				 AtlConfig *cfg)
-{
-	Relation	index = buildstate->index;
-	ForkNumber	forkNum = buildstate->forkNum;
-	AtlPackResult *pack = &packing->pack;
-	uint32		n_pages = pack->n_pages;
-	uint32		old_pages;
-	instr_time	start;
-
-	INSTR_TIME_SET_CURRENT(start);
-
-	plan->old_nblocks = RelationGetNumberOfBlocksInFork(index, forkNum);
-	old_pages = plan->old_nblocks - HNSW_HEAD_BLKNO;
-	plan->new_loc = (AtlTupleRef *) AtlAllocArray(maps->n_tuples,
-												   sizeof(AtlTupleRef));
-
-	/*
-	 * The assembly already fixed the page plan, so it is used as is:
-	 * no replay over the order and no re-cut at page capacity.  The
-	 * layout must be size-neutral, i.e. occupy exactly the data pages
-	 * of the vanilla index it replaces.
-	 */
-	if (n_pages == 0 || pack->page_start == NULL || pack->page_start[0] != 0)
-		elog(ERROR, "ATL repack: the assembled page plan is missing");
-	if (n_pages != old_pages)
-		elog(ERROR, "ATL repack: assembled %u pages but the vanilla index has %u data pages",
-			 n_pages, old_pages);
-
-	plan->n_pages = n_pages;
-	plan->page_count = (uint16 *) palloc((Size) n_pages * sizeof(uint16));
-	plan->page_start = pack->page_start;
-	plan->page_used = pack->page_used;
-
-	/* Fill the per-page tuple counts and the id -> new location map */
-	for (uint32 p = 0; p < n_pages; p++)
-	{
-		uint32		start_pos = pack->page_start[p];
-		uint32		end_pos = (p + 1 < n_pages)
-			? pack->page_start[p + 1]
-			: maps->n_tuples;
-
-		if (start_pos >= end_pos || end_pos - start_pos > PG_UINT16_MAX)
-			elog(ERROR, "ATL repack: assembled page %u holds %u tuples",
-				 p, end_pos - start_pos);
-
-		plan->page_count[p] = (uint16) (end_pos - start_pos);
-
-		for (uint32 i = start_pos; i < end_pos; i++)
-		{
-			uint32		id = pack->order[i];
-
-			plan->new_loc[id].blkno = (BlockNumber) (HNSW_HEAD_BLKNO + p);
-			plan->new_loc[id].offno = (OffsetNumber) (i - start_pos + 1);
-		}
-	}
-
-	elog(INFO, "ATL repack: stage 4 layout planned: %u pages "
-		 "(vanilla data pages %u, packing had %u logical pages), %.3f ms",
-		 n_pages, old_pages, packing->logical_pages, AtlElapsedMs(start));
-
-	AtlCheckBudget(buildstate->atl_context, cfg, peak_mem,
-				   "stage 4 relocation planning");
+	return ATL_NO_POSITION;
 }
 
 /*
- * Pass 1 walks the packed order, i.e. the old pages in random order.
- * The read of the old page that the order visits ATL_PASS1_PAGE_AHEAD
- * positions from now is issued early (batch 2 D6b of the GPO repack),
- * and a flat-array prefetch covers the relocation lookup of every
- * neighbor pointer (D6a).  Both are hints only: the loop performs the
- * authoritative loads and checks.
+ * Next live sorted position after `position` (which must be live).
+ * Crossing the end of the positive chain lands on the first live
+ * zero-weight position, mirroring the single all-position list the
+ * packer used before D8.
  */
-#define ATL_PASS1_PAGE_AHEAD 128
-
-#if defined(__GNUC__) || defined(__clang__)
-#define ATL_PREFETCH(addr)	__builtin_prefetch((addr))
-#else
-#define ATL_PREFETCH(addr)	((void) 0)
-#endif
-
-static void
-AtlPrefetchAhead(Relation index, ForkNumber forkNum, const AtlMaps *maps,
-				 const uint32 *order, uint32 n, uint32 s,
-				 BlockNumber *last_blk)
+static uint32
+AtlUnplacedNext(const AtlUnplacedList *unplaced, uint32 position)
 {
-	BlockNumber	blkno;
-
-	if (!AtlPrefetchAllowed())
-		return;
-
-	s += ATL_PASS1_PAGE_AHEAD;
-	if (s >= n)
-		return;
-
-	blkno = maps->loc[order[s]].blkno;
-	if (blkno != *last_blk)
+	if (position < unplaced->zero_start)
 	{
-		PrefetchBuffer(index, forkNum, blkno);
-		*last_blk = blkno;
+		uint32		next = unplaced->next[position];
+
+		if (next != ATL_NO_POSITION)
+			return next;
+		return AtlFirstLiveZero(unplaced, unplaced->zero_start);
 	}
+
+	for (uint32 p = position + 1; p < unplaced->n_positions; p++)
+	{
+		if (!AtlZeroPositionRemoved(unplaced, p))
+			return p;
+	}
+	return ATL_NO_POSITION;
 }
 
-/* Prefetch the relocation entry of one old pointer. */
-static inline void
-AtlPrefetchRemap(const AtlMaps *maps, const AtlTupleRef *new_loc,
-				 ItemPointer tid)
+/* Remove one live sorted position from the unplaced set. */
+static void
+AtlRemoveUnplaced(AtlUnplacedList *unplaced, uint32 position)
 {
-	BlockNumber	blkno = ItemPointerGetBlockNumber(tid);
-	OffsetNumber offno = ItemPointerGetOffsetNumber(tid);
+	Assert(position < unplaced->n_positions);
+	Assert(unplaced->count > 0);
+
+	if (position < unplaced->zero_start)
+	{
+		uint32		prev = unplaced->prev[position];
+		uint32		next = unplaced->next[position];
+
+		if (prev == ATL_NO_POSITION)
+			unplaced->head = (next != ATL_NO_POSITION)
+				? next
+				: AtlFirstLiveZero(unplaced, unplaced->zero_start);
+		else
+			unplaced->next[prev] = next;
+
+		if (next != ATL_NO_POSITION)
+			unplaced->prev[next] = prev;
+
+		unplaced->next[position] = ATL_NO_POSITION;
+		unplaced->prev[position] = ATL_NO_POSITION;
+	}
+	else
+	{
+		/*
+		 * Zero-tail position picked as a softmax seed before the zero
+		 * branch fired: no list nodes exist, only the removal bitmap.
+		 */
+		Assert(!AtlZeroPositionRemoved(unplaced, position));
+		unplaced->zero_removed[(position - unplaced->zero_start) >> 5] |=
+			(1u << ((position - unplaced->zero_start) & 31));
+		if (unplaced->head == position)
+			unplaced->head = AtlUnplacedNext(unplaced, position);
+	}
+
+	unplaced->count--;
+
+	Assert((unplaced->count == 0) ==
+		   (unplaced->head == ATL_NO_POSITION));
+}
+
+/* Grow the page-pointer array without overflowing int or Size. */
+static void
+AtlEnsurePageCapacity(AtlPage ***pages, int *capacity, int needed)
+{
+	Size		max_capacity = Min((Size) PG_INT32_MAX,
+								   MaxAllocSize / sizeof(AtlPage *));
+	Size		new_capacity;
+
+	if (needed <= *capacity)
+		return;
+	if (needed < 0 || (Size) needed > max_capacity)
+		elog(ERROR, "ATL Phase 3: too many output pages");
+
+	if ((Size) *capacity > max_capacity / 2)
+		new_capacity = max_capacity;
+	else
+		new_capacity = (Size) *capacity * 2;
+
+	if (new_capacity < (Size) needed)
+		new_capacity = needed;
+
+	*pages = repalloc(*pages, new_capacity * sizeof(AtlPage *));
+	*capacity = (int) new_capacity;
+}
+
+/* ----------------------------------------------------------------
+ * softmax_sample (static helper)
+ *
+ * Given an array of (weight, tuple_id) pairs, softmax-sample one
+ * where probability is proportional to exp(weight / temperature).
+ *
+ * Returns the index into the candidates array.
+ * ---------------------------------------------------------------- */
+static int
+softmax_sample(AtlWeightedTuple *candidates, int n_cand, float temperature)
+{
+	float		total = 0.0f;
+	float	   *probs;
+	float		r;
+	float		accum = 0.0f;
+
+	if (n_cand <= 0)
+		return 0;
+	if (temperature <= 0.0f)
+		temperature = 1.0f;
+
+	probs = palloc(n_cand * sizeof(float));
+
+	for (int i = 0; i < n_cand; i++)
+	{
+		probs[i] = expf(candidates[i].weight / temperature);
+		total += probs[i];
+	}
+
+	if (total <= 0.0f)
+	{
+		/* All weights are zero -- pick uniformly */
+		pfree(probs);
+		return (int) (RandomDouble() * n_cand);
+	}
+
+	r = (float) RandomDouble() * total;
+	for (int i = 0; i < n_cand; i++)
+	{
+		accum += probs[i];
+		if (r <= accum)
+		{
+			pfree(probs);
+			return i;
+		}
+	}
+
+	pfree(probs);
+	return n_cand - 1;
+}
+
+/* ==================================================================
+ * Packing output arena
+ *
+ * Every packed page needs an AtlPage struct and a K-slot
+ * tuple_ids array.  At realistic sizes (100K tuples pack into ~90K
+ * pages per chain) the two pallocs per page cost more in allocator
+ * chunk headers and size-class rounding than the payload itself,
+ * so both are carved from big fixed-size blocks of
+ * ATL_PACK_PAGES_PER_BLOCK pages each.  Blocks are palloc'd once
+ * and never reallocated: every struct and tuple_ids slice stays at
+ * a stable address for the packing's lifetime, which Phase 4 relies
+ * on when page_add_tuple/page_remove_tuple rewrite tuple_ids in
+ * place.  Block ownership travels with the result through the
+ * arena handle: callers release the blocks with AtlFreePacking.
+ * ================================================================== */
+#define ATL_PACK_PAGES_PER_BLOCK 1024
+
+/* One palloc'd block; the payload follows the MAXALIGNed header */
+typedef struct AtlPackBlock
+{
+	struct AtlPackBlock *next;		/* list link walked by AtlFreePacking */
+}			AtlPackBlock;
+
+#define AtlPackBlockPayload(block) \
+	((char *) (block) + MAXALIGN(sizeof(AtlPackBlock)))
+
+struct AtlPackArena
+{
+	AtlPackBlock *page_blocks;		/* list of AtlPage payload blocks */
+	AtlPage    *next_page;			/* next unused struct in the tail block */
+	int			pages_left;		/* structs remaining in the tail block */
+	AtlPackBlock *ids_blocks;		/* list of tuple_ids payload blocks */
+	uint32	   *next_ids;			/* next unused K-slice in the tail block */
+	int			ids_left;		/* K-slices remaining in the tail block */
+	int			K;				/* tuple_ids slice size (page capacity) */
+};
+
+/* Carve a fresh block of payload bytes and push it onto *list. */
+static AtlPackBlock *
+AtlPackArenaNewBlock(AtlPackBlock **list, Size payload)
+{
+	AtlPackBlock *block = (AtlPackBlock *)
+		palloc(MAXALIGN(sizeof(AtlPackBlock)) + payload);
+
+	block->next = *list;
+	*list = block;
+	return block;
+}
+
+/* Next AtlPage struct, sliced off the tail page block. */
+static AtlPage *
+AtlPackArenaAllocPage(AtlPackArena *arena)
+{
+	if (arena->pages_left == 0)
+	{
+		AtlPackArenaNewBlock(&arena->page_blocks,
+							  (Size) ATL_PACK_PAGES_PER_BLOCK
+							  * sizeof(AtlPage));
+		arena->next_page = (AtlPage *) AtlPackBlockPayload(arena->page_blocks);
+		arena->pages_left = ATL_PACK_PAGES_PER_BLOCK;
+	}
+
+	arena->pages_left--;
+	return arena->next_page++;
+}
+
+/* Next K-slot tuple_ids slice, cut from the tail ids block. */
+static uint32 *
+AtlPackArenaAllocIds(AtlPackArena *arena)
+{
+	Size		slice = (Size) arena->K * sizeof(uint32);
+	uint32	   *ids;
+
+	if (arena->ids_left == 0)
+	{
+		Size		per_block = ATL_PACK_PAGES_PER_BLOCK;
+
+		/* Keep huge K within MaxAllocSize by shrinking the block */
+		if (per_block > MaxAllocSize / slice)
+			per_block = Max(1, MaxAllocSize / slice);
+
+		AtlPackArenaNewBlock(&arena->ids_blocks, per_block * slice);
+		arena->next_ids = (uint32 *) AtlPackBlockPayload(arena->ids_blocks);
+		arena->ids_left = (int) per_block;
+	}
+
+	arena->ids_left--;
+	ids = arena->next_ids;
+	arena->next_ids += arena->K;
+	return ids;
+}
+
+/* ----------------------------------------------------------------
+ * Implicit zero-weight tail (D8)
+ *
+ * A page ID >= tail->page_base is a singleton page that was never
+ * materialized: its only tuple is the one whose page_assignment[]
+ * equals that page ID (implicit pages are numbered in ascending
+ * tuple-ID order).  A refinement move into such a page materializes it
+ * into a small open-addressing overlay keyed by page ID; the page then
+ * holds its original tuple first and the moved-in tuples after it,
+ * exactly like the old per-page allocation.
+ * ---------------------------------------------------------------- */
+
+#define ATL_OVERLAY_MIN_CAP 16
+
+static inline uint32
+AtlOverlayHash(uint32 key)
+{
+	/* Fibonacci hashing; page IDs are dense and sequential */
+	return key * 2654435761u;
+}
+
+AtlPage *
+AtlPackingTailPage(const AtlPackingTail *tail, AtlPage **pages, int page_id)
+{
+	uint32		key;
+	uint32		mask;
 	uint32		slot;
 
-	if (blkno < HNSW_HEAD_BLKNO || blkno >= maps->n_blocks ||
-		offno < FirstOffsetNumber)
+	Assert(tail != NULL);
+	Assert(page_id >= 0 && page_id < tail->n_pages);
+
+	if (page_id < tail->page_base)
+		return pages[page_id];
+
+	if (tail->overlay_cap == 0)
+		return NULL;
+
+	key = (uint32) page_id + 1;
+	mask = (uint32) tail->overlay_cap - 1;
+	slot = AtlOverlayHash(key) & mask;
+	while (tail->overlay_keys[slot] != 0)
+	{
+		if (tail->overlay_keys[slot] == key)
+			return tail->overlay_pages[slot];
+		slot = (slot + 1) & mask;
+	}
+	return NULL;
+}
+
+static void
+AtlOverlayInsert(AtlPackingTail *tail, int page_id, AtlPage *page)
+{
+	uint32		key = (uint32) page_id + 1;
+	uint32		mask;
+	uint32		slot;
+
+	Assert(page_id >= tail->page_base && page_id < tail->n_pages);
+
+	if (tail->overlay_cap == 0 ||
+		(tail->n_overlays + 1) * 2 > tail->overlay_cap)
+	{
+		int			new_cap = (tail->overlay_cap == 0)
+			? ATL_OVERLAY_MIN_CAP : tail->overlay_cap * 2;
+		uint32	   *new_keys = palloc0((Size) new_cap * sizeof(uint32));
+		AtlPage  **new_pages = palloc((Size) new_cap * sizeof(AtlPage *));
+
+		for (int i = 0; i < tail->overlay_cap; i++)
+		{
+			uint32		old_key = tail->overlay_keys[i];
+
+			if (old_key == 0)
+				continue;
+			mask = (uint32) new_cap - 1;
+			slot = AtlOverlayHash(old_key) & mask;
+			while (new_keys[slot] != 0)
+				slot = (slot + 1) & mask;
+			new_keys[slot] = old_key;
+			new_pages[slot] = tail->overlay_pages[i];
+		}
+
+		if (tail->overlay_keys != NULL)
+			pfree(tail->overlay_keys);
+		if (tail->overlay_pages != NULL)
+			pfree(tail->overlay_pages);
+		tail->overlay_keys = new_keys;
+		tail->overlay_pages = new_pages;
+		tail->overlay_cap = new_cap;
+	}
+
+	mask = (uint32) tail->overlay_cap - 1;
+	slot = AtlOverlayHash(key) & mask;
+	while (tail->overlay_keys[slot] != 0)
+	{
+		Assert(tail->overlay_keys[slot] != key);
+		slot = (slot + 1) & mask;
+	}
+	tail->overlay_keys[slot] = key;
+	tail->overlay_pages[slot] = page;
+	tail->n_overlays++;
+}
+
+AtlPage *
+AtlPackingTailMaterialize(AtlPackingTail *tail, int page_id, uint32 tuple_id)
+{
+	AtlPage   *page;
+
+	Assert(tail->arena != NULL);
+	Assert(page_id >= tail->page_base && page_id < tail->n_pages);
+	Assert(tail->overlay_cap == 0 ||
+		   AtlPackingTailPage(tail, NULL, page_id) == NULL);
+
+	page = AtlPackArenaAllocPage(tail->arena);
+	page->page_id = page_id;
+	page->n_tuples = 1;
+	page->capacity = tail->capacity;
+	page->tuple_ids = AtlPackArenaAllocIds(tail->arena);
+	page->tuple_ids[0] = tuple_id;
+
+	AtlOverlayInsert(tail, page_id, page);
+	return page;
+}
+
+/* ----------------------------------------------------------------
+ * AtlFreePacking
+ *
+ * Release packing output.  The page structs and their tuple_ids
+ * arrays live inside arena blocks and are never freed per page;
+ * only the page pointer array, the assignment array, the overlay
+ * tables, and the arena blocks themselves go here.
+ * ---------------------------------------------------------------- */
+void
+AtlFreePacking(AtlPage **pages, int *page_assignment,
+				AtlPackArena *arena, AtlPackingTail *tail)
+{
+	AtlPackBlock *block;
+
+	if (pages != NULL)
+		pfree(pages);
+	if (page_assignment != NULL)
+		pfree(page_assignment);
+
+	if (tail != NULL)
+	{
+		if (tail->overlay_keys != NULL)
+			pfree(tail->overlay_keys);
+		if (tail->overlay_pages != NULL)
+			pfree(tail->overlay_pages);
+		tail->overlay_keys = NULL;
+		tail->overlay_pages = NULL;
+		tail->overlay_cap = 0;
+		tail->n_overlays = 0;
+	}
+
+	if (arena == NULL)
 		return;
 
-	ATL_PREFETCH(&maps->page_base[blkno]);
-	slot = maps->page_base[blkno] + (uint32) (offno - FirstOffsetNumber);
-	if (slot < maps->page_base[blkno + 1])
-		ATL_PREFETCH(&new_loc[slot]);
+	block = arena->page_blocks;
+	while (block != NULL)
+	{
+		AtlPackBlock *next = block->next;
+
+		pfree(block);
+		block = next;
+	}
+
+	block = arena->ids_blocks;
+	while (block != NULL)
+	{
+		AtlPackBlock *next = block->next;
+
+		pfree(block);
+		block = next;
+	}
+
+	pfree(arena);
 }
 
+/* ----------------------------------------------------------------
+ * AtlGreedyPackingInternal
+ *
+ * Greedy seed-and-grow packing over a row view (materialized matrix
+ * rows or on-demand counter extraction -- see AtlRowView).  This is
+ * the shared Phase 3 engine; the public matrix and counter entry
+ * points below are thin wrappers.
+ *
+ * Algorithm:
+ *   1. Sort all tuples by point_weight descending
+ *      and link their sorted positions in an unplaced list.  Only the
+ *      positive-weight prefix gets list nodes; the zero-weight suffix
+ *      is an implicit ascending tail (D8).
+ *   2. While unplaced tuples remain:
+ *      a. If the max remaining weight <= 0, place each remaining
+ *         tuple in its own singleton page and stop.  Those pages are
+ *         left implicit (D8): page IDs follow ascending tuple ID, and
+ *         a page ID >= out_tail->page_base stands for the singleton of
+ *         the tuple whose page_assignment[] equals it.
+ *      b. Select seed: either deterministic (first unplaced = max
+ *         weight) or softmax-sampled from top seed_softmax candidates.
+ *      c. Create a new page with the seed.
+ *      d. Grow the page: enumerate the top candidates from the
+ *         unplaced list (limit = 10*K or sqrt(unplaced)) and greedily
+ *         add the one with highest sum-of-affinity to page members.
+ *      e. Finalize the page.
+ *   3. Output page_assignment[], pages[], n_pages and the tail
+ *      descriptor.
+ *
+ * Page structs and tuple_ids arrays are carved from the arena (see
+ * above), not palloc'd per page.
+ *
+ * Parameters:
+ *   rv              - Row view (per-tuple top-K + point weights)
+ *   N               - Tuple count of this side
+ *   K               - Page capacity (max tuples per page)
+ *   seed_softmax    - Softmax window for seed selection
+ *                     0 = always pick max-weight unplaced tuple
+ *   out_page_assignment - Output: page_assignment[t] = page_id
+ *   out_pages       - Output: array of materialized AtlPage pointers
+ *                     (length out_tail->page_base)
+ *   out_n_pages     - Output: total logical page count (incl. implicit)
+ *   out_arena       - Output: arena owning the pages' storage
+ *                     (NULL when N == 0)
+ *   out_tail        - Output: implicit-tail descriptor (page_base,
+ *                     total page count, overlay state)
+ * ---------------------------------------------------------------- */
 static void
-AtlExtractTuples(HnswBuildState *buildstate, AtlMaps *maps,
-				 AtlPacking *packing, AtlRewritePlan *plan, BufFile *file,
-				 AtlSpots *spots, Pointer scratch)
+AtlGreedyPackingInternal(AtlRowView *rv, uint32 N, int K, int seed_softmax,
+						  int **out_page_assignment, AtlPage ***out_pages,
+						  int *out_n_pages, AtlPackArena **out_arena,
+						  AtlPackingTail *out_tail)
 {
-	Relation	index = buildstate->index;
-	ForkNumber	forkNum = buildstate->forkNum;
-	AtlPackResult *pack = &packing->pack;
-	uint32		n = maps->n_tuples;
-	uint32		spot_cursor = 0;
-	BlockNumber	last_blk = InvalidBlockNumber;
+	AtlWeightedTuple *sorted;
+	AtlUnplacedList unplaced;
+	int			n_pages = 0;
+	int			page_base = -1;
+	uint32		z0 = 0;
+	AtlPage  **pages;
+	int		   *page_assignment;
+	int			pages_capacity = 64;
+	AtlPackArena *arena;
 
-	for (uint32 s = 0; s < n; s++)
+	memset(out_tail, 0, sizeof(*out_tail));
+
+	if (N == 0)
 	{
-		uint32		id = pack->order[s];
-		AtlTupleRef loc = maps->loc[id];
-		uint16		expected_len = maps->len[id];
-		Buffer		buf;
-		Page		page;
-		ItemId		iid;
-		Size		tuplen;
-		uint16		len16;
-
-		AtlPrefetchAhead(index, forkNum, maps, pack->order, n, s, &last_blk);
-
-		buf = ReadBufferExtended(index, forkNum, loc.blkno, RBM_NORMAL, NULL);
-		LockBuffer(buf, BUFFER_LOCK_SHARE);
-		page = BufferGetPage(buf);
-		iid = PageGetItemId(page, loc.offno);
-
-		if (!ItemIdIsNormal(iid))
-		{
-			UnlockReleaseBuffer(buf);
-			elog(ERROR, "ATL repack: tuple (%u,%u) disappeared during rewrite",
-				 loc.blkno, loc.offno);
-		}
-
-		tuplen = ItemIdGetLength(iid);
-		if (tuplen != (Size) expected_len || tuplen > HNSW_TUPLE_ALLOC_SIZE)
-		{
-			UnlockReleaseBuffer(buf);
-			elog(ERROR, "ATL repack: tuple (%u,%u) has length %zu, expected %u",
-				 loc.blkno, loc.offno, tuplen, expected_len);
-		}
-
-		memcpy(scratch, PageGetItem(page, iid), tuplen);
-		UnlockReleaseBuffer(buf);
-
-		if (maps->type[id] == HNSW_ELEMENT_TUPLE_TYPE)
-		{
-			HnswElementTuple etup = (HnswElementTuple) scratch;
-
-			if (!HnswIsElementTuple(etup))
-				elog(ERROR, "ATL repack: (%u,%u) no longer holds an ElementTuple",
-					 loc.blkno, loc.offno);
-
-			AtlRemapTid(&etup->neighbortid, maps, plan->new_loc,
-						HNSW_NEIGHBOR_TUPLE_TYPE, "neighbortid");
-		}
-		else
-		{
-			HnswNeighborTuple ntup = (HnswNeighborTuple) scratch;
-			Size		max_count;
-
-			if (!HnswIsNeighborTuple(ntup))
-				elog(ERROR, "ATL repack: (%u,%u) no longer holds a NeighborTuple",
-					 loc.blkno, loc.offno);
-
-			if (tuplen < offsetof(HnswNeighborTupleData, indextids))
-				elog(ERROR, "ATL repack: NeighborTuple at (%u,%u) is shorter than its header",
-					 loc.blkno, loc.offno);
-			max_count = (tuplen - offsetof(HnswNeighborTupleData, indextids)) /
-				sizeof(ItemPointerData);
-			if ((Size) ntup->count > max_count)
-				elog(ERROR, "ATL repack: NeighborTuple at (%u,%u) claims %u entries but holds at most %zu",
-					 loc.blkno, loc.offno, ntup->count, max_count);
-
-			/* warm the relocation entries before remapping */
-			for (int i = 0; i < ntup->count; i++)
-			{
-				if (ItemPointerIsValid(&ntup->indextids[i]))
-					AtlPrefetchRemap(maps, plan->new_loc, &ntup->indextids[i]);
-			}
-
-			for (int i = 0; i < ntup->count; i++)
-			{
-				if (ItemPointerIsValid(&ntup->indextids[i]))
-					AtlRemapTid(&ntup->indextids[i], maps, plan->new_loc,
-								HNSW_ELEMENT_TUPLE_TYPE, "indextid");
-			}
-		}
-
-		if (spot_cursor < (uint32) spots->n && spots->pos[spot_cursor] == s)
-		{
-			spots->hash[spot_cursor] = AtlTupleFingerprint(maps, id, scratch,
-														   expected_len);
-			spot_cursor++;
-		}
-
-		len16 = expected_len;
-		BufFileWrite(file, &len16, sizeof(uint16));
-		BufFileWrite(file, scratch, expected_len);
-
-		if ((s & 0x3FF) == 0)
-			CHECK_FOR_INTERRUPTS();
+		*out_page_assignment = NULL;
+		*out_pages = NULL;
+		*out_n_pages = 0;
+		*out_arena = NULL;
+		return;
 	}
-}
+	if (K <= 0)
+		elog(ERROR, "ATL Phase 3: page capacity must be positive (K=%d)", K);
+	if ((Size) N > MaxAllocSize / sizeof(AtlWeightedTuple) ||
+		(Size) N > MaxAllocSize / sizeof(uint32) ||
+		(Size) N > MaxAllocSize / sizeof(int) ||
+		(Size) K > MaxAllocSize / sizeof(uint32))
+		elog(ERROR, "ATL Phase 3: packing allocation is too large "
+			 "(n_tuples=%u, K=%d)", N, K);
 
-/* Everything the per-page verification needs. */
-typedef struct AtlVerifyCtx
-{
-	const AtlMaps *maps;
-	const AtlRewritePlan *plan;
-	const AtlPackResult *pack;
-	const AtlSpots *spots;
-	uint32		spot_cursor;
-	uint32		total;			/* tuples verified so far */
-	uint64		ptr_checks;
-	int			spots_passed;
-}			AtlVerifyCtx;
-
-/*
- * A pointer of the new chain must address a planned slot whose tuple
- * has the expected type.
- */
-static bool
-AtlCheckTarget(const AtlVerifyCtx *ctx, ItemPointer tid, uint8 expected_type)
-{
-	BlockNumber	t_blk = ItemPointerGetBlockNumber(tid);
-	OffsetNumber t_off = ItemPointerGetOffsetNumber(tid);
-	uint32		target_pos;
-	uint32		target_id;
-
-	if (!ItemPointerIsValid(tid) ||
-		t_blk < HNSW_HEAD_BLKNO ||
-		t_blk >= HNSW_HEAD_BLKNO + ctx->plan->n_pages ||
-		t_off < FirstOffsetNumber ||
-		t_off > (OffsetNumber) ctx->plan->page_count[t_blk - HNSW_HEAD_BLKNO])
-		return false;
-
-	target_pos = ctx->plan->page_start[t_blk - HNSW_HEAD_BLKNO] +
-		(t_off - FirstOffsetNumber);
-	if (target_pos >= ctx->maps->n_tuples)
-		return false;
-
-	target_id = ctx->pack->order[target_pos];
-	return ctx->maps->type[target_id] == expected_type;
-}
-
-/*
- * Verify one freshly filled page (batch 2 D4 of the GPO repack):
- * tuple count and chain link, per-tuple length and type, pointer
- * closure into the new chain including the target types, and the
- * payload fingerprints recorded in pass 1.  Called with the page
- * buffer locked exclusively and not yet dirty; errors release the
- * buffer first.  pos_base is the packed position of the page's first
- * tuple.
- */
-static void
-AtlVerifyFilledPage(Buffer buf, Page page, BlockNumber blkno, int n_tuples,
-					uint32 pos_base, AtlVerifyCtx *ctx)
-{
-	const AtlMaps *maps = ctx->maps;
-	const AtlRewritePlan *plan = ctx->plan;
-	const AtlPackResult *pack = ctx->pack;
-	uint32		p = blkno - HNSW_HEAD_BLKNO;
-	OffsetNumber maxoffno = PageGetMaxOffsetNumber(page);
-	uint32		pos = pos_base;
-
-	if (maxoffno != (OffsetNumber) n_tuples)
+	/* ---- Step 1: Sort all tuples by point_weight descending ---- */
+	sorted = palloc(N * sizeof(AtlWeightedTuple));
+	for (uint32 i = 0; i < N; i++)
 	{
-		UnlockReleaseBuffer(buf);
-		elog(ERROR, "ATL repack: verification failed: block %u holds %u tuples, expected %u",
-			 blkno, maxoffno, n_tuples);
+		sorted[i].tuple_id = i;
+		sorted[i].weight = AtlRowViewRowWeight(rv, i);
 	}
-
-	if (HnswPageGetOpaque(page)->nextblkno !=
-		((p + 1 < plan->n_pages)
-		 ? (BlockNumber) (HNSW_HEAD_BLKNO + p + 1)
-		 : InvalidBlockNumber))
-	{
-		UnlockReleaseBuffer(buf);
-		elog(ERROR, "ATL repack: verification failed: block %u has a broken nextblkno link",
-			 blkno);
-	}
-
-	for (OffsetNumber offno = FirstOffsetNumber; offno <= maxoffno; offno++)
-	{
-		ItemId		iid = PageGetItemId(page, offno);
-		Pointer		tup = PageGetItem(page, iid);
-		uint32		id;
-
-		if (pos >= maps->n_tuples)
-		{
-			UnlockReleaseBuffer(buf);
-			elog(ERROR, "ATL repack: verification failed: more tuples on the new chain than planned");
-		}
-		id = pack->order[pos];
-
-		if (ItemIdGetLength(iid) != (Size) maps->len[id])
-		{
-			UnlockReleaseBuffer(buf);
-			elog(ERROR, "ATL repack: verification failed: tuple at (%u,%u) has length %u, expected %u",
-				 blkno, offno, (uint32) ItemIdGetLength(iid), maps->len[id]);
-		}
-
-		if (maps->type[id] == HNSW_ELEMENT_TUPLE_TYPE)
-		{
-			HnswElementTuple etup = (HnswElementTuple) tup;
-
-			if (!HnswIsElementTuple(etup))
-			{
-				UnlockReleaseBuffer(buf);
-				elog(ERROR, "ATL repack: verification failed: (%u,%u) is not an ElementTuple",
-					 blkno, offno);
-			}
-
-			if (!AtlCheckTarget(ctx, &etup->neighbortid,
-								HNSW_NEIGHBOR_TUPLE_TYPE))
-			{
-				UnlockReleaseBuffer(buf);
-				elog(ERROR, "ATL repack: verification failed: neighbortid (%u,%u) of (%u,%u) does not address a NeighborTuple of the new chain",
-					 ItemPointerGetBlockNumber(&etup->neighbortid),
-					 ItemPointerGetOffsetNumber(&etup->neighbortid),
-					 blkno, offno);
-			}
-		}
-		else
-		{
-			HnswNeighborTuple ntup = (HnswNeighborTuple) tup;
-
-			if (!HnswIsNeighborTuple(ntup))
-			{
-				UnlockReleaseBuffer(buf);
-				elog(ERROR, "ATL repack: verification failed: (%u,%u) is not a NeighborTuple",
-					 blkno, offno);
-			}
-
-			/* Invalid slots can occur mid-list (each layer pads its own
-			 * segment), so every entry is inspected. */
-			for (int i = 0; i < ntup->count; i++)
-			{
-				ItemPointer tid = &ntup->indextids[i];
-
-				if (!ItemPointerIsValid(tid))
-					continue;
-
-				if (!AtlCheckTarget(ctx, tid, HNSW_ELEMENT_TUPLE_TYPE))
-				{
-					UnlockReleaseBuffer(buf);
-					elog(ERROR, "ATL repack: verification failed: neighbor pointer (%u,%u) of (%u,%u) does not address an ElementTuple of the new chain",
-						 ItemPointerGetBlockNumber(tid),
-						 ItemPointerGetOffsetNumber(tid), blkno, offno);
-				}
-				ctx->ptr_checks++;
-			}
-		}
-
-		if (ctx->spot_cursor < (uint32) ctx->spots->n &&
-			ctx->spots->pos[ctx->spot_cursor] == pos)
-		{
-			if (AtlTupleFingerprint(maps, id, tup, ItemIdGetLength(iid)) !=
-				ctx->spots->hash[ctx->spot_cursor])
-			{
-				UnlockReleaseBuffer(buf);
-				elog(ERROR, "ATL repack: verification failed: payload of tuple at (%u,%u) changed",
-					 blkno, offno);
-			}
-			ctx->spots_passed++;
-			ctx->spot_cursor++;
-		}
-
-		pos++;
-		ctx->total++;
-	}
-}
-
-/*
- * Zero-reinit one data block of the new layout and fill it
- * sequentially from the temp file.  The layout is size-neutral, so
- * every block exists already and is recycled with RBM_ZERO_AND_LOCK
- * (no disk read, page zeroed in memory).  The page is verified while
- * it is still locked, which replaces a second read of the whole index.
- */
-static void
-AtlFillPage(Relation index, ForkNumber forkNum, BlockNumber blkno,
-			BlockNumber nextblkno, BufFile *file, int n_tuples,
-			Pointer scratch, uint32 pos_base, AtlVerifyCtx *ctx)
-{
-	Buffer		buf;
-	Page		page;
-
-	buf = ReadBufferExtended(index, forkNum, blkno, RBM_ZERO_AND_LOCK, NULL);
-
-	if (BufferGetBlockNumber(buf) != blkno)
-	{
-		UnlockReleaseBuffer(buf);
-		elog(ERROR, "ATL repack: page allocation returned block %u, expected %u",
-			 BufferGetBlockNumber(buf), blkno);
-	}
-
-	page = BufferGetPage(buf);
-	HnswInitPage(buf, page);
-	HnswPageGetOpaque(page)->nextblkno = nextblkno;
-
-	for (int i = 0; i < n_tuples; i++)
-	{
-		uint16		len;
-
-		BufFileReadExact(file, &len, sizeof(uint16));
-		if (len > HNSW_TUPLE_ALLOC_SIZE)
-		{
-			UnlockReleaseBuffer(buf);
-			elog(ERROR, "ATL repack: corrupt temp record length %u", len);
-		}
-		BufFileReadExact(file, scratch, len);
-
-		{
-			OffsetNumber offno = PageAddItem(page, (Item) scratch, len,
-											 InvalidOffsetNumber, false, false);
-
-			if (offno != (OffsetNumber) (FirstOffsetNumber + i))
-			{
-				UnlockReleaseBuffer(buf);
-				elog(ERROR, "ATL repack: tuple %d of new block %u landed at offset %u",
-					 i, blkno, offno);
-			}
-		}
-	}
-
-	/* still locked and clean: inspect the page before it goes dirty */
-	AtlVerifyFilledPage(buf, page, blkno, n_tuples, pos_base, ctx);
-
-	MarkBufferDirty(buf);
-	UnlockReleaseBuffer(buf);
-	CHECK_FOR_INTERRUPTS();
-}
-
-/*
- * Closure checks that need every page: the tuple total, the page
- * counts, and the metapage entry and insert locations.
- */
-static void
-AtlVerifyFinish(Relation index, ForkNumber forkNum, AtlVerifyCtx *ctx)
-{
-	uint64		sum_counts = 0;
-	Buffer		buf;
-	Page		page;
-	HnswMetaPage metap;
-
-	if (ctx->total != ctx->maps->n_tuples)
-		elog(ERROR, "ATL repack: verification failed: %u tuples on the new chain, expected %u",
-			 ctx->total, ctx->maps->n_tuples);
-
-	for (uint32 p = 0; p < ctx->plan->n_pages; p++)
-		sum_counts += ctx->plan->page_count[p];
-	if (sum_counts != ctx->maps->n_tuples)
-		elog(ERROR, "ATL repack: verification failed: page counts sum to %llu, expected %u",
-			 (unsigned long long) sum_counts, ctx->maps->n_tuples);
-
-	buf = ReadBufferExtended(index, forkNum, HNSW_METAPAGE_BLKNO,
-							 RBM_NORMAL, NULL);
-	LockBuffer(buf, BUFFER_LOCK_SHARE);
-	page = BufferGetPage(buf);
-	metap = HnswPageGetMeta(page);
-
-	if (metap->entryBlkno < HNSW_HEAD_BLKNO ||
-		metap->entryBlkno >= HNSW_HEAD_BLKNO + ctx->plan->n_pages ||
-		metap->entryOffno < FirstOffsetNumber ||
-		metap->entryOffno >
-		(OffsetNumber) ctx->plan->page_count[metap->entryBlkno - HNSW_HEAD_BLKNO] ||
-		metap->insertPage !=
-		(BlockNumber) (HNSW_HEAD_BLKNO + ctx->plan->n_pages - 1))
-	{
-		UnlockReleaseBuffer(buf);
-		elog(ERROR, "ATL repack: verification failed: metapage entry/insert locations do not match the new chain");
-	}
-	UnlockReleaseBuffer(buf);
-}
-
-static void
-AtlRewritePackedLayout(HnswBuildState *buildstate, AtlMaps *maps,
-					   AtlPacking *packing, AtlConfig *cfg, Size *peak_mem)
-{
-	Relation	index = buildstate->index;
-	ForkNumber	forkNum = buildstate->forkNum;
-	AtlRewritePlan plan;
-	AtlVerifyCtx vctx;
-	BufFile    *file;
-	Pointer		scratch;
-	HnswElement	entryPoint;
-	AtlSpots	spots;
-	uint32		entry_id;
-	BlockNumber	new_nblocks;
-	instr_time	total_start;
-	instr_time	stage_start;
-	double		plan_ms;
-	double		extract_ms;
-	double		rewrite_ms;
-	double		verify_ms;
-
-	INSTR_TIME_SET_CURRENT(total_start);
-	memset(&plan, 0, sizeof(plan));
-	memset(&vctx, 0, sizeof(vctx));
-
-	entryPoint = HnswGetEntryPoint(index);
-	if (entryPoint == NULL)
-		elog(ERROR, "ATL repack: stage 4 requires an entry point");
-	entry_id = AtlLocate(maps, entryPoint->blkno, entryPoint->offno,
-						 HNSW_ELEMENT_TUPLE_TYPE, "entry point");
-
-	elog(INFO, "ATL repack: stage 4 rewriting the index in packed order "
-		 "(two-pass, in-place, single chain)");
-
-	/* ---- plan ---- */
-	INSTR_TIME_SET_CURRENT(stage_start);
-	AtlPlanNewLayout(buildstate, maps, packing, &plan, peak_mem, cfg);
-	plan_ms = AtlElapsedMs(stage_start);
-
-	/* every refilled page is checked against the plan while it is
-	 * still locked (pass 2) */
-	vctx.maps = maps;
-	vctx.plan = &plan;
-	vctx.pack = &packing->pack;
-	vctx.spots = &spots;
-
-	/* ---- pass 1: extract + pointer translation into a temp file ---- */
-	INSTR_TIME_SET_CURRENT(stage_start);
-	scratch = (Pointer) palloc(HNSW_TUPLE_ALLOC_SIZE);
-	file = BufFileCreateTemp(false);
-	AtlPickSpots(&spots, maps->n_tuples);
-
-	AtlExtractTuples(buildstate, maps, packing, &plan, file, &spots, scratch);
-
-	if (BufFileSeek(file, 0, 0, SEEK_SET) != 0)
-		elog(ERROR, "ATL repack: cannot rewind the tuple temp file");
-
-	extract_ms = AtlElapsedMs(stage_start);
-	elog(INFO, "ATL repack: pass 1 extracted %u tuples in %.3f ms "
-		 "(temp file %.1f MB on disk, not charged to the memory budget)",
-		 maps->n_tuples, extract_ms,
-		 (double) BufFileSize(file) / (1024.0 * 1024.0));
-
-	AtlCheckBudget(buildstate->atl_context, cfg, peak_mem,
-				   "stage 4 extraction");
-
-	/* ---- pass 2: refill every data page, verify it, finish the metapage ---- */
-	INSTR_TIME_SET_CURRENT(stage_start);
-
-	for (uint32 p = 0; p < plan.n_pages; p++)
-		AtlFillPage(index, forkNum, HNSW_HEAD_BLKNO + p,
-					(p + 1 < plan.n_pages)
-					? (BlockNumber) (HNSW_HEAD_BLKNO + p + 1)
-					: InvalidBlockNumber,
-					file, plan.page_count[p], scratch, plan.page_start[p],
-					&vctx);
-
-	BufFileClose(file);
-	file = NULL;
+	qsort(sorted, N, sizeof(AtlWeightedTuple), compare_weighted_desc);
 
 	/*
-	 * Size-neutral by construction: every old data page was refilled in
-	 * place, so the relation is neither extended nor truncated.  The
-	 * page counts were already checked in AtlPlanNewLayout(); this
-	 * confirms the relation on disk.
+	 * First zero-weight sorted position.  Weights are sums of positive
+	 * expf() decay terms, so a row's weight is zero exactly when it has
+	 * no monitored slot; qsort's descending order puts all of them in
+	 * sorted[z0..N).  D8: only sorted[0..z0) needs unplaced list nodes.
 	 */
-	new_nblocks = RelationGetNumberOfBlocksInFork(index, forkNum);
-	if (new_nblocks != plan.old_nblocks)
-		elog(ERROR, "ATL repack: the rewrite changed the index from %u to %u blocks",
-			 plan.old_nblocks, new_nblocks);
+	z0 = 0;
+	while (z0 < N && sorted[z0].weight > 0.0f)
+		z0++;
 
-	/* Metapage: entry point + insert page.  Build-time discipline:
-	 * plain MarkBufferDirty, no GenericXLog (BuildIndex's
-	 * log_newpage_range covers WAL after this returns). */
+	/* ---- Step 2: Link positive sorted positions; zero tail implicit ---- */
+	unplaced.n_positions = N;
+	unplaced.zero_start = z0;
+	unplaced.zero_removed_words = ATL_BITMAP_WORDS(N - z0);
+	unplaced.next = (z0 > 0) ? palloc((Size) z0 * sizeof(uint32)) : NULL;
+	unplaced.prev = (z0 > 0) ? palloc((Size) z0 * sizeof(uint32)) : NULL;
+	unplaced.zero_removed = (N > z0)
+		? palloc0((Size) unplaced.zero_removed_words * sizeof(uint32))
+		: NULL;
+	unplaced.count = (int) N;
+	unplaced.head = (z0 > 0) ? 0 : z0;
+
+	for (uint32 i = 0; i < z0; i++)
 	{
-		Buffer		buf;
-		Page		page;
-		HnswMetaPage metap;
-		AtlTupleRef	new_entry = plan.new_loc[entry_id];
-
-		buf = ReadBufferExtended(index, forkNum, HNSW_METAPAGE_BLKNO,
-								 RBM_NORMAL, NULL);
-		LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
-		page = BufferGetPage(buf);
-		metap = HnswPageGetMeta(page);
-
-		metap->entryBlkno = new_entry.blkno;
-		metap->entryOffno = new_entry.offno;
-		/* entryLevel is unchanged: the tuple content is preserved */
-		metap->insertPage = HNSW_HEAD_BLKNO + plan.n_pages - 1;
-
-		MarkBufferDirty(buf);
-		UnlockReleaseBuffer(buf);
+		unplaced.prev[i] = (i == 0) ? ATL_NO_POSITION : i - 1;
+		unplaced.next[i] = (i + 1 == z0) ? ATL_NO_POSITION : i + 1;
 	}
 
-	rewrite_ms = AtlElapsedMs(stage_start);
-	elog(INFO, "ATL repack: pass 2 rewrote %u pages in %.3f ms",
-		 plan.n_pages, rewrite_ms);
+	/* ---- Allocate output arrays and the packing arena ---- */
+	page_assignment = palloc(N * sizeof(int));
+	for (uint32 i = 0; i < N; i++)
+		page_assignment[i] = -1;
 
-	AtlCheckBudget(buildstate->atl_context, cfg, peak_mem,
-				   "stage 4 rewrite");
+	pages = palloc(pages_capacity * sizeof(AtlPage *));
 
-	/* ---- closure checks that need every page (the per-page checks
-	 * already ran inside pass 2) ---- */
-	INSTR_TIME_SET_CURRENT(stage_start);
-	AtlVerifyFinish(index, forkNum, &vctx);
-	verify_ms = AtlElapsedMs(stage_start);
+	arena = (AtlPackArena *) palloc0(sizeof(AtlPackArena));
+	arena->K = K;
 
-	elog(INFO, "ATL repack: rewrite verified (%llu neighbor pointers, "
-		 "%d spot checks; pages checked while being filled) in %.3f ms",
-		 (unsigned long long) vctx.ptr_checks, vctx.spots_passed, verify_ms);
-
-	elog(INFO, "ATL repack timing: plan=%.3f ms, pass1=%.3f ms, "
-		 "pass2+finish=%.3f ms, verify=%.3f ms, stage 4 total=%.3f ms",
-		 plan_ms, extract_ms, rewrite_ms, verify_ms,
-		 AtlElapsedMs(total_start));
-	elog(INFO, "ATL repack memory: peak pipeline context %llu MB",
-		 (unsigned long long) (*peak_mem >> 20));
-
-	elog(NOTICE, "ATL repack complete (single-chain, %u data pages, "
-		 "size-neutral), old_blocks=%u new_blocks=%u",
-		 plan.n_pages, plan.old_nblocks, new_nblocks);
-}
-
-/* ----------------------------------------------------------------
- * Stages 1-3 driver
- * ---------------------------------------------------------------- */
-
-static bool
-AtlRepackRun(HnswBuildState *buildstate, AtlMaps *out_maps,
-			 AtlPacking *packing, Size *peak_mem)
-{
-	Relation	index = buildstate->index;
-	ForkNumber	forkNum = buildstate->forkNum;
-	AtlConfig	cfg;
-	AtlMaps		maps;
-	AtlAccumulator acc;
-	AtlConvergence conv;
-	atl_tidhash_hash *sample_hash;
-	uint32	   *resolved = NULL;
-	uint32	   *reservoir;
-	uint32	   *queries;
-	int			n_resolved = 0;
-	int			n_reservoir = 0;
-	uint64		elements_seen = 0;
-	int			n_queries = 0;
-	int			S;
-	int			m;
-	uint64		element_accesses = 0;
-	uint64		neighbor_accesses = 0;
-	int			completed = 0;
-	bool		early_stop = false;
-	instr_time	total_start;
-	instr_time	stage_start;
-	double		id_ms;
-	double		trace_ms;
-	double		pack_ms;
-	int			slots;
-
-	AtlPopulateConfig(&cfg);
-	INSTR_TIME_SET_CURRENT(total_start);
-
-	if (forkNum != MAIN_FORKNUM)
+	/* ---- Main loop: seed-and-grow ---- */
+	while (unplaced.count > 0)
 	{
-		elog(INFO, "ATL repack: skipped for fork \"%s\" (main fork only)",
-			 forkNames[forkNum]);
-		return false;
-	}
+		AtlPage   *page;
+		int			scan_limit;
+		uint32		best_candidate_position;
+		float		best_score;
 
-	memset(&maps, 0, sizeof(maps));
-	memset(&acc, 0, sizeof(acc));
-	memset(packing, 0, sizeof(*packing));
-
-	elog(INFO, "ATL repack: running stages 1-3 on the materialized "
-		 "single-chain index (atl_enable=%s, atl_repack=%s)",
-		 atl_enable ? "on" : "off", atl_repack ? "on" : "off");
-
-	/* ---- Stage 1 ---- */
-	INSTR_TIME_SET_CURRENT(stage_start);
-
-	sample_hash = atl_tidhash_create(CurrentMemoryContext, 64, NULL);
-	if (buildstate->atl_n_samples > 0)
-	{
-		for (int i = 0; i < buildstate->atl_n_samples; i++)
+		/* --------------------------------------------------------
+		 * Check if all remaining tuples have zero/negative affinity.
+		 * If so, place each in its own singleton page and exit the
+		 * main loop — Section 3.4 Step 3.
+		 * -------------------------------------------------------- */
 		{
-			AtlSampleEntry *se;
-			bool		found;
+			uint32		first_unplaced = unplaced.head;
 
-			se = atl_tidhash_insert(sample_hash,
-									buildstate->atl_samples[i], &found);
-			if (!found)
-				se->resolved = false;
-		}
-	}
-
-	S = cfg.sample_queries;
-	if (S <= 0)
-		S = 1;
-	reservoir = (uint32 *) palloc((Size) S * sizeof(uint32));
-
-	AtlAssignPhysicalIds(buildstate, &maps, sample_hash,
-						 &n_resolved, reservoir, S, &n_reservoir,
-						 &elements_seen);
-
-	/* Compact the resolved sample set.  Iterate the hash rather than
-	 * the raw reservoir: HOT chains can offer the same root heap TID
-	 * more than once, and the hash has already deduplicated them. */
-	if (n_resolved > 0)
-	{
-		atl_tidhash_iterator it;
-		AtlSampleEntry *se;
-		int			n_dense = 0;
-
-		resolved = (uint32 *) palloc((Size) n_resolved * sizeof(uint32));
-
-		atl_tidhash_start_iterate(sample_hash, &it);
-		while ((se = atl_tidhash_iterate(sample_hash, &it)) != NULL)
-		{
-			if (se->resolved)
-				resolved[n_dense++] = se->id;
-		}
-		n_resolved = n_dense;
-	}
-
-	id_ms = AtlElapsedMs(stage_start);
-	elog(INFO, "ATL repack: assigned %u unified tuple IDs "
-		 "(E=%u N=%u) on %u data pages in %.3f ms; element bytes=%.1f MB "
-		 "neighbor bytes=%.1f MB",
-		 maps.n_tuples, maps.n_elements, maps.n_neighbors, maps.n_pages,
-		 id_ms,
-		 (double) maps.element_bytes / (1024.0 * 1024.0),
-		 (double) maps.neighbor_bytes / (1024.0 * 1024.0));
-
-	/* A map array sized to the tuple count is the stage-1 bulk */
-	{
-		Size		map_bytes = (Size) maps.n_tuples *
-			(sizeof(AtlTupleRef) + sizeof(uint16) + sizeof(uint8));
-
-		elog(INFO, "ATL repack: ID maps %.1f MB",
-			 (double) map_bytes / (1024.0 * 1024.0));
-	}
-
-	AtlCheckBudget(buildstate->atl_context, &cfg, peak_mem,
-				   "stage 1 physical ID maps");
-
-	if (maps.n_tuples == 0 || maps.n_elements == 0)
-	{
-		elog(INFO, "ATL repack: empty index, nothing to do");
-		return false;
-	}
-
-	/* Query set: serial BuildCallback samples, else the page reservoir */
-	S = cfg.sample_queries;
-	if (S <= 0)
-	{
-		elog(INFO, "ATL repack: sample_queries=%d, skipping trace", S);
-		return false;
-	}
-	if (S > (int) maps.n_elements)
-		S = (int) maps.n_elements;
-
-	if (n_resolved > 0)
-	{
-		queries = resolved;
-		n_queries = Min(S, n_resolved);
-		elog(INFO, "ATL repack: %d / %d heap samples resolved, tracing %d",
-			 n_resolved, buildstate->atl_n_samples, n_queries);
-	}
-	else
-	{
-		queries = reservoir;
-		n_queries = Min(S, n_reservoir);
-		elog(NOTICE, "ATL repack: no heap samples (parallel build), "
-			 "using the %d-element page-scan reservoir", n_queries);
-	}
-
-	/* ---- Stage 2 counters ---- */
-	slots = AtlChooseSlots(&cfg, maps.n_tuples, &packing->budget);
-	packing->m_slots = slots;
-
-	AtlInitCounters(&acc.counters, buildstate->atl_context, maps.n_tuples, slots);
-	acc.n_tuples = maps.n_tuples;
-	acc.n_completed = 0;
-	acc.effective_window = cfg.window > 0 ? cfg.window : 100;
-	acc.effective_lambda = cfg.decay_lambda > 0.0
-		? (float) cfg.decay_lambda
-		: (float) acc.effective_window / 3.0f;
-	if (acc.effective_lambda < FLT_MIN)
-		acc.effective_lambda = (float) acc.effective_window / 3.0f;
-
-	elog(INFO, "ATL repack: unified sparse counters: rows=%u M=%d "
-		 "(%.1f MB if dense), window=%d, lambda=%.2f",
-		 maps.n_tuples, slots,
-		 (double) (Size) maps.n_tuples * slots * sizeof(AtlSlot) / (1024.0 * 1024.0),
-		 acc.effective_window, (double) acc.effective_lambda);
-
-	AtlCheckBudget(buildstate->atl_context, &cfg, peak_mem,
-				   "stage 2 bounded counters");
-
-	HnswGetMetaPageInfo(index, &m, NULL);
-
-	INSTR_TIME_SET_CURRENT(stage_start);
-	AtlConvInit(&conv, &acc);
-	{
-		MemoryContext qctx = AllocSetContextCreate(buildstate->atl_context,
-												   "ATL repack query context",
-												   ALLOCSET_DEFAULT_SIZES);
-		int			ef_search = cfg.ef_search > 0 ? cfg.ef_search : 64;
-
-		for (int i = 0; i < n_queries; i++)
-		{
-			MemoryContext oldCtx = MemoryContextSwitchTo(qctx);
-
-			AtlTraceQuery(index, forkNum, queries[i], &maps,
-						  &buildstate->support, m, ef_search, &acc,
-						  &element_accesses, &neighbor_accesses);
-
-			MemoryContextSwitchTo(oldCtx);
-			MemoryContextReset(qctx);
-
-			acc.n_completed++;
-			completed++;
-			CHECK_FOR_INTERRUPTS();
-
-			if ((i + 1) % ATL_CONV_INTERVAL == 0)
+			if (first_unplaced != ATL_NO_POSITION &&
+				sorted[first_unplaced].weight <= 0.0f)
 			{
-				AtlCheckBudget(buildstate->atl_context, &cfg, peak_mem,
-							   "stage 2 trace accumulation");
+				/*
+				 * D8: every remaining tuple has zero weight.  The old code
+				 * gave each one a singleton AtlPage plus a K-slot
+				 * tuple_ids array; at 100M that is 99.6% of all pages and
+				 * the bulk of the packing arena.  Page IDs still follow
+				 * ascending tuple ID -- the exact order the old zero-weight
+				 * loop produced -- but the pages stay implicit: a page ID
+				 * >= out_tail->page_base denotes the singleton of the tuple
+				 * t whose page_assignment[t] equals that ID.
+				 */
+				int			n_assigned = 0;
 
-				if (AtlConvCheck(&conv, &acc))
+				page_base = n_pages;
+				for (uint32 i = 0; i < N; i++)
 				{
-					early_stop = true;
-					elog(INFO, "ATL repack: early stop after %d queries "
-						 "(top-K Jaccard %.4f >= %.2f for %d consecutive checks)",
-						 completed, conv.last_avg, ATL_CONV_JACCARD,
-						 conv.streak);
-					break;
+					if (page_assignment[i] < 0)
+					{
+						page_assignment[i] = n_pages++;
+						n_assigned++;
+					}
 				}
+				Assert(n_assigned == unplaced.count);
+				Assert(page_base + n_assigned == n_pages);
+				unplaced.count = 0;
+				break;
 			}
 		}
 
-		MemoryContextDelete(qctx);
+		/* === Seed Selection (§3.4 Step 2a) === */
+		{
+			uint32		seed_id;
+			uint32		seed_position;
+
+			if (seed_softmax > 0 && unplaced.count > 1)
+			{
+				/* Softmax-sample from top seed_softmax unplaced */
+				int			n_cand = Min(seed_softmax, unplaced.count);
+				AtlWeightedTuple *candidates;
+				uint32	   *cand_positions;
+				uint32		position = unplaced.head;
+				int			selected;
+
+				candidates = palloc(n_cand * sizeof(AtlWeightedTuple));
+				cand_positions = palloc(n_cand * sizeof(uint32));
+
+				for (int ci = 0; ci < n_cand; ci++)
+				{
+					Assert(position != ATL_NO_POSITION);
+					candidates[ci] = sorted[position];
+					cand_positions[ci] = position;
+					position = AtlUnplacedNext(&unplaced, position);
+				}
+
+				selected = softmax_sample(candidates, n_cand, 1.0f);
+				seed_id = candidates[selected].tuple_id;
+				seed_position = cand_positions[selected];
+				pfree(candidates);
+				pfree(cand_positions);
+			}
+			else
+			{
+				/* Deterministic: pick first unplaced (max weight) */
+				if (unplaced.head == ATL_NO_POSITION)
+					break;	/* safety: all placed */
+
+				seed_position = unplaced.head;
+				seed_id = sorted[seed_position].tuple_id;
+			}
+
+			/* Create new page with seed (§3.4 Step 2b) */
+			page = AtlPackArenaAllocPage(arena);
+			page->page_id = n_pages;
+			page->n_tuples = 1;
+			page->capacity = K;
+			page->tuple_ids = AtlPackArenaAllocIds(arena);
+			page->tuple_ids[0] = seed_id;
+			AtlRemoveUnplaced(&unplaced, seed_position);
+		}
+
+		/* === Grow Page (§3.4 Step 2c) === */
+		while (page->n_tuples < K && unplaced.count > 0)
+		{
+			int			base_limit = Max(K, (int) sqrt((double) unplaced.count));
+
+			scan_limit = (int) Min((int64) 10 * K, (int64) base_limit);
+
+			best_score = 0.0f;
+			best_candidate_position = ATL_NO_POSITION;
+
+			/* Enumerate the top scan_limit live sorted positions. */
+			{
+				int			scanned = 0;
+				uint32		position = unplaced.head;
+
+				while (position != ATL_NO_POSITION && scanned < scan_limit)
+				{
+					uint32		candidate_position = position;
+					uint32		cand_id = sorted[candidate_position].tuple_id;
+
+					position = AtlUnplacedNext(&unplaced, candidate_position);
+					scanned++;
+
+					if (best_score > 0.0f &&
+						sorted[candidate_position].weight == 0.0f)
+					{
+						/*
+						 * Heuristic: if we already found a positive
+						 * affinity candidate, skip zero-weight tuples
+						 * as they cannot contribute positive affinity.
+						 */
+						continue;
+					}
+
+					{
+						float		score = 0.0f;
+
+						/* Extract the candidate's top-K once, then
+						 * answer every member lookup from it */
+						AtlRowViewSetRow(rv, cand_id);
+
+						for (int m = 0; m < page->n_tuples; m++)
+						{
+							score += AtlRowViewLookup(rv,
+													   page->tuple_ids[m]);
+						}
+
+						if (score > best_score)
+						{
+							best_score = score;
+							best_candidate_position = candidate_position;
+						}
+					}
+				}
+			}
+
+			/* If no candidate has positive affinity, stop growing */
+			if (best_candidate_position == ATL_NO_POSITION)
+				break;
+
+			/* Add best candidate to page (§3.4 Step 2c cont.) */
+			{
+				uint32		cand_id = sorted[best_candidate_position].tuple_id;
+
+				page->tuple_ids[page->n_tuples++] = cand_id;
+				AtlRemoveUnplaced(&unplaced, best_candidate_position);
+			}
+		}
+
+		/* === Finalize Page (§3.4 Step 2d) === */
+		AtlEnsurePageCapacity(&pages, &pages_capacity, n_pages + 1);
+		pages[n_pages] = page;
+
+		for (int m = 0; m < page->n_tuples; m++)
+			page_assignment[page->tuple_ids[m]] = n_pages;
+
+		n_pages++;
 	}
-	trace_ms = AtlElapsedMs(stage_start);
-	elog(INFO, "ATL repack: traced %d / %d samples in %.3f ms%s; "
-		 "avg accesses/query: element=%.1f neighbor=%.1f",
-		 completed, n_queries, trace_ms, early_stop ? " (early stop)" : "",
-		 completed > 0 ? (double) element_accesses / completed : 0.0,
-		 completed > 0 ? (double) neighbor_accesses / completed : 0.0);
 
-	AtlLogCounters(&acc.counters);
-	AtlConvFree(&conv);
+	*out_page_assignment = page_assignment;
+	*out_pages = pages;
+	*out_n_pages = n_pages;
+	*out_arena = arena;
 
-	if (acc.n_completed == 0)
-	{
-		elog(WARNING, "ATL repack: no traces collected, skipping packing");
-		AtlFreeCounters(&acc.counters);
-		return false;
-	}
+	out_tail->page_base = (page_base >= 0) ? page_base : n_pages;
+	out_tail->n_pages = n_pages;
+	out_tail->capacity = K;
+	out_tail->arena = arena;
 
-	/* compact the sparse rows before the packing reads them */
-	AtlFinalizeCounters(&acc.counters);
-
-	/* ---- Stage 3 ---- */
-	INSTR_TIME_SET_CURRENT(stage_start);
-	AtlRunPacking(buildstate, &maps, &acc, &cfg, packing, peak_mem);
-	pack_ms = AtlElapsedMs(stage_start);
-	AtlCheckBudget(buildstate->atl_context, &cfg, peak_mem,
-				   "stage 3 packing");
-
-	AtlFreeCounters(&acc.counters);
-
-	/* Project stage 4's persistent allocation (new locations) */
-	{
-		Size		used = MemoryContextMemAllocated(buildstate->atl_context, true);
-		Size		projected = used +
-			(Size) maps.n_tuples * sizeof(AtlTupleRef) + 1024 * 1024;
-
-		if (projected > packing->budget)
-			ereport(ERROR,
-					(errcode(ERRCODE_OUT_OF_MEMORY),
-					 errmsg("ATL repack: projected stage 4 memory (%zu MB) exceeds hnsw.atl_max_memory budget (%zu MB)",
-							projected / (1024 * 1024),
-							packing->budget / (1024 * 1024))));
-	}
-
-	elog(INFO, "ATL repack timing: ID assignment=%.3f ms, trace=%.3f ms, "
-		 "packing=%.3f ms, stages 1-3 total=%.3f ms",
-		 id_ms, trace_ms, pack_ms, AtlElapsedMs(total_start));
-	elog(INFO, "ATL repack memory: peak pipeline context %llu MB (stages 1-3)",
-		 (unsigned long long) (*peak_mem >> 20));
-
-	*out_maps = maps;
-	return true;
+	pfree(sorted);
+	if (unplaced.next != NULL)
+		pfree(unplaced.next);
+	if (unplaced.prev != NULL)
+		pfree(unplaced.prev);
+	if (unplaced.zero_removed != NULL)
+		pfree(unplaced.zero_removed);
 }
 
 /* ----------------------------------------------------------------
- * Entry point
+ * AtlGreedyPackingFromCounters
+ *
+ * Phase 3 entry point over the bounded Space-Saving counters (the
+ * P2 repack pipeline's route): every tuple's top-K partners and
+ * point weight are computed on demand from its M counter slots, so
+ * no affinity matrix is ever materialized.  Retained entries are
+ * selected by weight, ties by the smaller partner ID; the only extra
+ * memory is the row view's constant-budget extraction memo (see
+ * AtlRowView), released before returning.
+ * ---------------------------------------------------------------- */
+void
+AtlGreedyPackingFromCounters(const AtlBoundedCounters *counters,
+							  int top_affinity, int K, int seed_softmax,
+							  int **out_page_assignment, AtlPage ***out_pages,
+							  int *out_n_pages, AtlPackArena **out_arena,
+							  AtlPackingTail *out_tail)
+{
+	AtlRowView rv;
+
+	AtlRowViewInitCounters(&rv, counters, top_affinity);
+	AtlGreedyPackingInternal(&rv, counters->n_rows, K, seed_softmax,
+							  out_page_assignment, out_pages,
+							  out_n_pages, out_arena, out_tail);
+	AtlRowViewFinish(&rv);
+}
+
+/* ----------------------------------------------------------------
+ * AtlFlattenPacking
+ *
+ * Emit a packing result in page-major write order.  Materialized pages
+ * are copied in page-ID order; implicit zero-weight pages (D8) follow
+ * in ascending page ID, which is also ascending tuple ID, so one
+ * monotone sweep over page_assignment[] recovers them without storing
+ * their IDs.  Pages materialized by refinement into the overlay are
+ * emitted from their tuple_ids[] like any other materialized page.
+ * ---------------------------------------------------------------- */
+void
+AtlFlattenPacking(AtlPage **pages, const AtlPackingTail *tail,
+				   const int *P, uint32 n_tuples, const char *label,
+				   uint32 *order)
+{
+	uint32		idx = 0;
+	uint32		cursor = 0;
+
+	for (int p = 0; p < tail->page_base; p++)
+	{
+		AtlPage   *page = pages[p];
+
+		for (int m = 0; m < page->n_tuples; m++)
+			order[idx++] = page->tuple_ids[m];
+	}
+
+	for (int p = tail->page_base; p < tail->n_pages; p++)
+	{
+		AtlPage   *page = AtlPackingTailPage(tail, pages, p);
+
+		if (page != NULL)
+		{
+			for (int m = 0; m < page->n_tuples; m++)
+				order[idx++] = page->tuple_ids[m];
+			continue;
+		}
+
+		while (cursor < n_tuples && P[cursor] != p)
+			cursor++;
+
+		if (cursor >= n_tuples)
+			elog(ERROR, "ATL repack: %s packing placed %u of %u tuples",
+				 label, idx, n_tuples);
+
+		order[idx++] = cursor;
+	}
+
+	if (idx != n_tuples)
+		elog(ERROR, "ATL repack: %s packing placed %u of %u tuples",
+			 label, idx, n_tuples);
+}
+
+/* ==================================================================
+ * Phase 4: Iterative BNF-style Refinement (§3.5, Algorithm 4)
+ *
+ * After greedy packing, each tuple is in a page with some set of
+ * partners.  Phase 4 iteratively examines each tuple and considers
+ * moving it to a better page — i.e., a page that contains more of
+ * its affinity partners — using BNF-style (Best-Neighbor-First)
+ * single-tuple moves.
+ *
+ * Algorithm (simplified):
+ *   for iter = 1 to max_iterations:
+ *     for each tuple t:
+ *       current_score = sum affinities with current page members
+ *       best_page = current_page, best_gain = 0
+ *       for each candidate page p (where t has affinity partners
+ *            AND has space):
+ *         new_score = sum affinities with page p members
+ *         gain = new_score - current_score
+ *         if gain > best_gain: best_page = p, best_gain = gain
+ *       if best_page != current_page: move t
+ *     if no moves: converged
+ *
+ * Simplifications (per task spec):
+ *   1. Only consider pages where t's affinity partners reside
+ *      (candidate pages come straight from t's own top-K row -- the
+ *      page->partners inverted index of the original design was built
+ *      every iteration but never queried, so it is gone)
+ *   2. Sequential processing (no shuffle)
+ *   3. Early termination when n_moves == 0
+ * ================================================================== */
+
+/* ----------------------------------------------------------------
+ * Page helper: remove a tuple from a page's tuple_ids array.
+ * Shifts subsequent elements down to close the gap.
+ * ---------------------------------------------------------------- */
+static void
+page_remove_tuple(AtlPage *page, uint32 tuple_id)
+{
+	int			idx = -1;
+
+	for (int i = 0; i < page->n_tuples; i++)
+	{
+		if (page->tuple_ids[i] == tuple_id)
+		{
+			idx = i;
+			break;
+		}
+	}
+
+	if (idx < 0)
+		return;					/* not found */
+
+	for (int i = idx; i < page->n_tuples - 1; i++)
+		page->tuple_ids[i] = page->tuple_ids[i + 1];
+
+	page->n_tuples--;
+}
+
+/* ----------------------------------------------------------------
+ * Page helper: add a tuple to a page's tuple_ids array.
+ * Requires page->n_tuples < page->capacity (caller must check).
+ * ---------------------------------------------------------------- */
+static void
+page_add_tuple(AtlPage *page, uint32 tuple_id)
+{
+	if (page->n_tuples >= page->capacity)
+		elog(ERROR, "ATL Phase 4: page %d is full (n_tuples=%d, capacity=%d)",
+			 page->page_id, page->n_tuples, page->capacity);
+
+	page->tuple_ids[page->n_tuples++] = tuple_id;
+}
+
+/* ----------------------------------------------------------------
+ * AtlIterativeRefinementInternal
+ *
+ * Main Phase 4 engine over a row view.  Iteratively examines each
+ * tuple and considers moving it to a page with stronger total
+ * affinity.
+ *
+ * Simplifications per the task specification:
+ *   - Candidate pages: only pages where t has at least one affinity
+ *     partner (determined by scanning t's top-K row), plus pages
+ *     with empty slots (not full).  No pair-exchange between full
+ *     pages.
+ *   - Sequential processing: tuples are processed in order 0..N-1.
+ *   - Convergence: stops when n_moves == 0.
+ *
+ * The page->partners inverted index of the original design was
+ * rebuilt every iteration but never actually queried (candidate
+ * pages always came from t's own row), so it is gone entirely.
  * ---------------------------------------------------------------- */
 
-void
-AtlRepackMain(HnswBuildState *buildstate)
+/*
+ * D8 hot-path page lookup: materialized pages (the overwhelming
+ * majority) are a plain array index, so keep the overlay/function
+ * call out of the per-entry refinement loop.
+ */
+static inline AtlPage *
+AtlRefinePage(AtlPage **pages, const AtlPackingTail *tail, int page_id)
 {
-	MemoryContext atl_ctx;
-	MemoryContext oldCtx;
-	AtlMaps		maps;
-	AtlPacking	packing;
-	AtlConfig	cfg;
-	Size		peak_mem = 0;
-	bool		packed;
+	if (page_id < tail->page_base)
+		return pages[page_id];
+	return AtlPackingTailPage(tail, pages, page_id);
+}
 
-	if (!AtlEnabled())
+static void
+AtlIterativeRefinementInternal(AtlRowView *rv, int *P, AtlPage **pages,
+								AtlPackingTail *tail, int n_tuples,
+								int max_iterations, int K)
+{
+	int			n_pages = tail->n_pages;
+
+	if (n_tuples <= 0 || n_pages <= 0 || max_iterations <= 0)
 		return;
 
-	AtlPopulateConfig(&cfg);
+	elog(INFO, "ATL Phase 4: starting iterative refinement "
+		 "(max_iter=%d, n_tuples=%d, n_pages=%d, K=%d)",
+		 max_iterations, n_tuples, n_pages, K);
 
-	atl_ctx = AllocSetContextCreate(CurrentMemoryContext,
-									"ATL repack context",
-									ALLOCSET_DEFAULT_SIZES);
-	buildstate->atl_context = atl_ctx;
-
-	oldCtx = MemoryContextSwitchTo(atl_ctx);
-
-	memset(&maps, 0, sizeof(maps));
-	memset(&packing, 0, sizeof(packing));
-
-	/* Stages 1-3 are read-only: catch and keep the vanilla layout */
-	PG_TRY();
+	for (int iter = 0; iter < max_iterations; iter++)
 	{
-		packed = AtlRepackRun(buildstate, &maps, &packing, &peak_mem);
+		int			n_moves = 0;
+		uint32	   *page_seen_gen;
+		uint32		gen;
+
+		/*
+		 * Generation counter for O(1) per-tuple dedup of candidate
+		 * pages.  Allocated once per iteration, avoids memset of a
+		 * potentially large array.
+		 */
+		page_seen_gen = palloc0(n_pages * sizeof(uint32));
+		gen = 1;
+
+		/* Process each tuple sequentially */
+		for (uint32 t = 0; t < (uint32) n_tuples; t++)
+		{
+			int			current_page = P[t];
+			float		current_score = 0.0f;
+			AtlPage   *cur_page;
+			int			best_page;
+			float		best_gain;
+			uint32		best_anchor = PG_UINT32_MAX;
+
+			if (current_page < 0 || current_page >= n_pages)
+				continue;
+
+			cur_page = AtlRefinePage(pages, tail, current_page);
+
+			/*
+			 * D8: an implicit page only ever holds a zero-weight tuple,
+			 * which has no affinity row.  The old code computed a zero
+			 * current score, found no candidate pages, and never moved
+			 * it; skipping the tuple is identical (I4).
+			 */
+			if (cur_page == NULL)
+				continue;
+
+			/* Sanity: tuple must be in its recorded page */
+			{
+				bool		found = false;
+
+				for (int m = 0; m < cur_page->n_tuples; m++)
+				{
+					if (cur_page->tuple_ids[m] == t)
+					{
+						found = true;
+						break;
+					}
+				}
+				if (!found)
+					continue;
+			}
+
+			/*
+			 * Extract t's top-K once: both the current-score sum and
+			 * all candidate-page lookups below address t's partners.
+			 */
+			AtlRowViewSetRow(rv, t);
+
+			/* Compute current score */
+			for (int m = 0; m < cur_page->n_tuples; m++)
+			{
+				uint32		u = cur_page->tuple_ids[m];
+
+				if (u != t)
+					current_score += AtlRowViewLookup(rv, u);
+			}
+
+			best_page = current_page;
+			best_gain = 0.0f;
+
+			/* Scan t's affinity entries to find candidate pages */
+			for (uint32 k = 0; k < rv->n_entries; k++)
+			{
+				uint32		partner = rv->entries[k].tuple_id;
+				int			pp = P[partner];
+				AtlPage   *cand_page;
+
+				if (pp < 0 || pp == current_page || pp >= n_pages)
+					continue;
+
+				/* Dedup: already considered this page for this tuple */
+				if (page_seen_gen[pp] == gen)
+					continue;
+				page_seen_gen[pp] = gen;
+
+				cand_page = AtlRefinePage(pages, tail, pp);
+
+				if (cand_page == NULL)
+				{
+					float		new_score;
+					float		gain;
+
+					/*
+					 * Implicit singleton page: its only tuple is the
+					 * partner (implicit pages are numbered by tuple ID).
+					 * Unreachable with the symmetric offer fold -- a
+					 * positive-weight tuple's partner always has a
+					 * non-empty counter row -- but keep the move
+					 * semantics exact.
+					 */
+					if (K <= 1)
+						continue;
+
+					new_score = AtlRowViewLookup(rv, partner);
+					gain = new_score - current_score;
+
+					if (gain > best_gain)
+					{
+						best_gain = gain;
+						best_page = pp;
+						best_anchor = partner;
+					}
+					continue;
+				}
+
+				/* Skip full pages */
+				if (cand_page->n_tuples >= K)
+					continue;
+
+				/* Compute new score */
+				{
+					float		new_score = 0.0f;
+					float		gain;
+
+					for (int m = 0; m < cand_page->n_tuples; m++)
+						new_score += AtlRowViewLookup(rv,
+													   cand_page->tuple_ids[m]);
+
+					gain = new_score - current_score;
+
+					if (gain > best_gain)
+					{
+						best_gain = gain;
+						best_page = pp;
+					}
+				}
+			}
+
+			gen++;
+
+			/* Move if beneficial */
+			if (best_page != current_page)
+			{
+				AtlPage   *best;
+
+				page_remove_tuple(cur_page, t);
+
+				if (best_page < tail->page_base)
+					best = pages[best_page];
+				else
+				{
+					best = AtlRefinePage(pages, tail, best_page);
+					if (best == NULL)
+						best = AtlPackingTailMaterialize(tail, best_page,
+														  best_anchor);
+				}
+
+				page_add_tuple(best, t);
+				P[t] = best_page;
+				n_moves++;
+			}
+		}
+
+		pfree(page_seen_gen);
+
+		elog(INFO, "ATL Phase 4: iteration %d/%d, n_moves=%d",
+			 iter + 1, max_iterations, n_moves);
+
+		if (n_moves == 0)
+		{
+			elog(INFO, "ATL Phase 4: converged after %d iterations",
+				 iter + 1);
+			break;
+		}
 	}
-	PG_CATCH();
-	{
-		ErrorData  *errdata;
+}
 
-		MemoryContextSwitchTo(oldCtx);
-		errdata = CopyErrorData();
-		FlushErrorState();
+/* ----------------------------------------------------------------
+ * AtlIterativeRefinementFromCounters
+ *
+ * Phase 4 entry point over the bounded Space-Saving counters (the
+ * P2 repack pipeline's route): each tuple's top-K partner list is
+ * re-extracted from its counter slots exactly once per tuple per
+ * iteration (AtlRowViewSetRow), and all move-evaluation lookups
+ * answer from that extraction.  No affinity matrix is materialized;
+ * the only extra memory is the row view's constant-budget
+ * extraction memo, released before returning.
+ * ---------------------------------------------------------------- */
+void
+AtlIterativeRefinementFromCounters(const AtlBoundedCounters *counters,
+									int top_affinity, int *P, AtlPage **pages,
+									AtlPackingTail *tail, int n_tuples,
+									int max_iterations, int K)
+{
+	AtlRowView rv;
 
-		MemoryContextDelete(atl_ctx);
-		buildstate->atl_context = NULL;
-		AtlRepackFreeSamples(buildstate);
+	AtlRowViewInitCounters(&rv, counters, top_affinity);
+	AtlIterativeRefinementInternal(&rv, P, pages, tail, n_tuples,
+									max_iterations, K);
+	AtlRowViewFinish(&rv);
+}
 
-		ereport(WARNING,
-				(errmsg("ATL repack aborted; falling back to default layout"),
-				 errdetail("%s", errdata->message ? errdata->message
-						   : "unknown error")));
-		FreeErrorData(errdata);
-		return;
-	}
-	PG_END_TRY();
-
-	if (!packed)
-	{
-		MemoryContextSwitchTo(oldCtx);
-		MemoryContextDelete(atl_ctx);
-		buildstate->atl_context = NULL;
-		AtlRepackFreeSamples(buildstate);
-		return;
-	}
-
-	/* Stage 4 rewrites pages in place: no catch-and-continue */
-	AtlRewritePackedLayout(buildstate, &maps, &packing, &cfg, &peak_mem);
-
-	MemoryContextSwitchTo(oldCtx);
-	MemoryContextDelete(atl_ctx);
-	buildstate->atl_context = NULL;
-	AtlRepackFreeSamples(buildstate);
+/* ----------------------------------------------------------------
+ * AtlPopulateConfig
+ *
+ * Populate an AtlConfig struct from GUC variables.
+ * Called by the re-layout pipeline to snapshot GUC values at build
+ * start time.
+ * ---------------------------------------------------------------- */
+void
+AtlPopulateConfig(AtlConfig *cfg)
+{
+	cfg->sample_queries = atl_sample_queries;
+	cfg->ef_search = atl_ef_search;
+	cfg->window = atl_window;
+	cfg->top_affinity = atl_top_affinity;
+	cfg->refine_iterations = atl_refine_iterations;
+	cfg->decay_lambda = atl_decay_lambda;
+	cfg->seed_softmax = atl_seed_softmax;
+	cfg->max_memory_mb = atl_max_memory;
+	cfg->affinity_slots = atl_affinity_slots;
+	cfg->affinity_slots_neighbor = atl_affinity_slots_neighbor;
 }

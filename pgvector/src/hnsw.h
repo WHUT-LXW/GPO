@@ -111,6 +111,7 @@
 extern int	hnsw_ef_search;
 extern int	hnsw_iterative_scan;
 extern int	hnsw_max_scan_tuples;
+extern int	hnsw_prng_seed;
 extern double hnsw_scan_mem_multiplier;
 extern int	hnsw_lock_tranche_id;
 
@@ -151,6 +152,11 @@ struct HnswElementData
 	BlockNumber neighborPage;
 	DatumPtr	value;
 	LWLock		lock;
+
+	/* Unused.  Kept only so that the per-element memory accounting -- and
+	 * with it the point where the build spills -- stays unchanged. */
+	uint32		atl_tuple_id;
+	uint32		atl_ntuple_id;
 };
 
 typedef HnswElementData * HnswElement;
@@ -263,6 +269,11 @@ typedef struct HnswQuery
 	Datum		value;
 }			HnswQuery;
 
+/* Forward declaration needed by hnswatl.h (included below) */
+typedef struct HnswBuildState HnswBuildState;
+#include "hnswatl.h"
+#include "hnswrepack.h"
+
 typedef struct HnswBuildState
 {
 	/* Info */
@@ -300,12 +311,12 @@ typedef struct HnswBuildState
 	HnswShared *hnswshared;
 	char	   *hnswarea;
 
-	/* ATL post-build repack (see hnswatl.h) */
-	ItemPointerData *atl_samples;	/* BuildCallback reservoir of heap TIDs */
-	int			atl_sample_cap;	/* Capacity of atl_samples (S) */
-	int			atl_n_samples;	/* Samples currently held */
-	uint64		atl_samples_seen;	/* Tuples offered to the sampler */
-	MemoryContext atl_context;	/* Dedicated context for the repack pass */
+	/* Affinity-aware re-layout pipeline (see hnswrepack.c) */
+	ItemPointerData *repack_samples;	/* BuildCallback reservoir of indexed heap TIDs */
+	int			repack_sample_cap;	/* Capacity of repack_samples (S) */
+	int			repack_n_samples;	/* Samples currently held */
+	uint64		repack_samples_seen;	/* Tuples offered to the sampler */
+	MemoryContext repack_context;	/* Dedicated MemoryContext for the repack pipeline */
 }			HnswBuildState;
 
 typedef struct HnswMetaPageData
@@ -319,6 +330,8 @@ typedef struct HnswMetaPageData
 	OffsetNumber entryOffno;
 	int16		entryLevel;
 	BlockNumber insertPage;
+	BlockNumber neighborInsertPage;
+	uint8		atl_build_status;		/* AtlBuildStatus */
 }			HnswMetaPageData;
 
 typedef HnswMetaPageData * HnswMetaPage;
@@ -432,7 +445,7 @@ HnswElement HnswInitElement(char *base, ItemPointer tid, int m, double ml, int m
 HnswElement HnswInitElementFromBlock(BlockNumber blkno, OffsetNumber offno);
 void		HnswFindElementNeighbors(char *base, HnswElement element, HnswElement entryPoint, Relation index, HnswSupport * support, int m, int efConstruction, bool existing);
 HnswSearchCandidate *HnswEntryCandidate(char *base, HnswElement em, HnswQuery * q, Relation rel, HnswSupport * support, bool loadVec);
-void		HnswUpdateMetaPage(Relation index, int updateEntry, HnswElement entryPoint, BlockNumber insertPage, ForkNumber forkNum, bool building);
+void		HnswUpdateMetaPage(Relation index, int updateEntry, HnswElement entryPoint, BlockNumber insertPage, BlockNumber neighborInsertPage, ForkNumber forkNum, bool building);
 void		HnswSetNeighborTuple(char *base, HnswNeighborTuple ntup, HnswElement e, int m);
 void		HnswAddHeapTid(HnswElement element, ItemPointer heaptid);
 HnswNeighborArray *HnswInitNeighborArray(int lm, HnswAllocator * allocator);

@@ -47,7 +47,6 @@
 #include "catalog/pg_type_d.h"
 #include "commands/progress.h"
 #include "hnsw.h"
-#include "hnswatl.h"
 #include "miscadmin.h"
 #include "optimizer/optimizer.h"
 #include "storage/bufmgr.h"
@@ -97,6 +96,7 @@ CreateMetaPage(HnswBuildState * buildstate)
 	metap->entryOffno = InvalidOffsetNumber;
 	metap->entryLevel = -1;
 	metap->insertPage = InvalidBlockNumber;
+	metap->atl_build_status = ATL_BUILD_NOT_STARTED;
 	((PageHeader) page)->pd_lower =
 		((char *) metap + sizeof(HnswMetaPageData)) - (char *) page;
 
@@ -133,41 +133,51 @@ HnswBuildAppendPage(Relation index, Buffer *buf, Page *page, ForkNumber forkNum)
 }
 
 /*
- * Create graph pages
+ * Create graph pages — centralized NeighborTuple version
+ *
+ * Maintains two independent page chains:
+ *   1. ElementTuple chain (ebuf/epage) — only ElementTuples
+ *   2. NeighborTuple chain (nbuf/npage) — only NeighborTuples
+ *
+ * ElementTuple.neighbortid → (neighborPage, neighborOffno)
+ * points to the centralized NeighborTuple page chain.
  */
 static void
 CreateGraphPages(HnswBuildState * buildstate)
 {
 	Relation	index = buildstate->index;
 	ForkNumber	forkNum = buildstate->forkNum;
-	Size		maxSize;
 	HnswElementTuple etup;
 	HnswNeighborTuple ntup;
 	BlockNumber insertPage;
+	BlockNumber neighborInsertPage;
 	HnswElement entryPoint;
-	Buffer		buf;
-	Page		page;
+	Buffer		ebuf;		/* ElementTuple page buffer */
+	Page		epage;		/* ElementTuple page */
+	Buffer		nbuf;		/* NeighborTuple page buffer (centralized pool) */
+	Page		npage;		/* NeighborTuple page (centralized pool) */
 	HnswElementPtr iter = buildstate->graph->head;
 	char	   *base = buildstate->hnswarea;
-
-	/* Calculate sizes */
-	maxSize = HNSW_MAX_SIZE;
 
 	/* Allocate once */
 	etup = palloc0(HNSW_TUPLE_ALLOC_SIZE);
 	ntup = palloc0(HNSW_TUPLE_ALLOC_SIZE);
 
-	/* Prepare first page */
-	buf = HnswNewBuffer(index, forkNum);
-	page = BufferGetPage(buf);
-	HnswInitPage(buf, page);
+	/* Prepare first ElementTuple page */
+	ebuf = HnswNewBuffer(index, forkNum);
+	epage = BufferGetPage(ebuf);
+	HnswInitPage(ebuf, epage);
+
+	/* Prepare first NeighborTuple page (centralized pool) */
+	nbuf = HnswNewBuffer(index, forkNum);
+	npage = BufferGetPage(nbuf);
+	HnswInitPage(nbuf, npage);
 
 	while (!HnswPtrIsNull(base, iter))
 	{
 		HnswElement element = HnswPtrAccess(base, iter);
 		Size		etupSize;
 		Size		ntupSize;
-		Size		combinedSize;
 		Pointer		valuePtr = HnswPtrAccess(base, element->value);
 
 		/* Update iterator */
@@ -179,7 +189,6 @@ CreateGraphPages(HnswBuildState * buildstate)
 		/* Calculate sizes */
 		etupSize = HNSW_ELEMENT_TUPLE_SIZE(VARSIZE_ANY(valuePtr));
 		ntupSize = HNSW_NEIGHBOR_TUPLE_SIZE(element->level, buildstate->m);
-		combinedSize = etupSize + ntupSize + sizeof(ItemIdData);
 
 		/* Initial size check */
 		if (etupSize > HNSW_TUPLE_ALLOC_SIZE)
@@ -189,47 +198,53 @@ CreateGraphPages(HnswBuildState * buildstate)
 
 		HnswSetElementTuple(base, etup, element);
 
-		/* Keep element and neighbors on the same page if possible */
-		if (PageGetFreeSpace(page) < etupSize || (combinedSize <= maxSize && PageGetFreeSpace(page) < combinedSize))
-			HnswBuildAppendPage(index, &buf, &page, forkNum);
+		/*
+		 * ElementTuple: write to ElementTuple page chain.
+		 * Append new ElementTuple page when out of space.
+		 */
+		if (PageGetFreeSpace(epage) < etupSize)
+			HnswBuildAppendPage(index, &ebuf, &epage, forkNum);
 
-		/* Calculate offsets */
-		element->blkno = BufferGetBlockNumber(buf);
-		element->offno = OffsetNumberNext(PageGetMaxOffsetNumber(page));
-		if (combinedSize <= maxSize)
-		{
-			element->neighborPage = element->blkno;
-			element->neighborOffno = OffsetNumberNext(element->offno);
-		}
-		else
-		{
-			element->neighborPage = element->blkno + 1;
-			element->neighborOffno = FirstOffsetNumber;
-		}
+		element->blkno = BufferGetBlockNumber(ebuf);
+		element->offno = OffsetNumberNext(PageGetMaxOffsetNumber(epage));
+
+		/*
+		 * NeighborTuple: write to centralized NeighborTuple page chain.
+		 * Append new NeighborTuple page when out of space.
+		 */
+		if (PageGetFreeSpace(npage) < ntupSize)
+			HnswBuildAppendPage(index, &nbuf, &npage, forkNum);
+
+		element->neighborPage = BufferGetBlockNumber(nbuf);
+		element->neighborOffno = OffsetNumberNext(PageGetMaxOffsetNumber(npage));
 
 		ItemPointerSet(&etup->neighbortid, element->neighborPage, element->neighborOffno);
 
-		/* Add element */
-		if (PageAddItem(page, (Item) etup, etupSize, InvalidOffsetNumber, false, false) != element->offno)
+		/* Add element to ElementTuple page */
+		if (PageAddItem(epage, (Item) etup, etupSize, InvalidOffsetNumber, false, false) != element->offno)
 			elog(ERROR, "failed to add index item to \"%s\"", RelationGetRelationName(index));
 
-		/* Add new page if needed */
-		if (PageGetFreeSpace(page) < ntupSize)
-			HnswBuildAppendPage(index, &buf, &page, forkNum);
-
-		/* Add placeholder for neighbors */
-		if (PageAddItem(page, (Item) ntup, ntupSize, InvalidOffsetNumber, false, false) != element->neighborOffno)
+		/* Add neighbor placeholder to centralized NeighborTuple page */
+		if (PageAddItem(npage, (Item) ntup, ntupSize, InvalidOffsetNumber, false, false) != element->neighborOffno)
 			elog(ERROR, "failed to add index item to \"%s\"", RelationGetRelationName(index));
 	}
 
-	insertPage = BufferGetBlockNumber(buf);
+	insertPage = BufferGetBlockNumber(ebuf);
+	neighborInsertPage = BufferGetBlockNumber(nbuf);
 
-	/* Commit */
-	MarkBufferDirty(buf);
-	UnlockReleaseBuffer(buf);
+	/* Commit ElementTuple page chain */
+	MarkBufferDirty(ebuf);
+	UnlockReleaseBuffer(ebuf);
+
+	/* Commit NeighborTuple page chain */
+	MarkBufferDirty(nbuf);
+	UnlockReleaseBuffer(nbuf);
 
 	entryPoint = HnswPtrAccess(base, buildstate->graph->entryPoint);
-	HnswUpdateMetaPage(index, HNSW_UPDATE_ENTRY_ALWAYS, entryPoint, insertPage, forkNum, true);
+	/* Pass actual neighborInsertPage to metapage */
+	HnswUpdateMetaPage(index, HNSW_UPDATE_ENTRY_ALWAYS, entryPoint,
+	                   insertPage, neighborInsertPage,
+	                   forkNum, true);
 
 	pfree(etup);
 	pfree(ntup);
@@ -570,6 +585,7 @@ BuildCallback(Relation index, ItemPointer tid, Datum *values,
 	HnswBuildState *buildstate = (HnswBuildState *) state;
 	HnswGraph  *graph = buildstate->graph;
 	MemoryContext oldCtx;
+	bool		inserted;
 
 	/* Skip nulls */
 	if (isnull[0])
@@ -579,25 +595,23 @@ BuildCallback(Relation index, ItemPointer tid, Datum *values,
 	oldCtx = MemoryContextSwitchTo(buildstate->tmpCtx);
 
 	/* Insert tuple */
+	inserted = InsertTuple(index, values, isnull, tid, buildstate);
+
+	/* Reset memory context */
+	MemoryContextSwitchTo(oldCtx);
+	MemoryContextReset(buildstate->tmpCtx);
+
+	if (inserted)
 	{
-		bool		inserted = InsertTuple(index, values, isnull, tid, buildstate);
-
 		/* Update progress */
-		if (inserted)
-		{
-			SpinLockAcquire(&graph->lock);
-			pgstat_progress_update_param(PROGRESS_CREATEIDX_TUPLES_DONE, ++graph->indtuples);
-			SpinLockRelease(&graph->lock);
-		}
+		SpinLockAcquire(&graph->lock);
+		pgstat_progress_update_param(PROGRESS_CREATEIDX_TUPLES_DONE, ++graph->indtuples);
+		SpinLockRelease(&graph->lock);
 
-		/* Reset memory context */
-		MemoryContextSwitchTo(oldCtx);
-		MemoryContextReset(buildstate->tmpCtx);
-
-		/* ATL: reservoir-sample the indexed heap TID for the post-build
-		 * trace.  Called outside tmpCtx so the array survives the reset. */
-		if (inserted)
-			AtlRepackSampleHeaptid(buildstate, tid);
+		/* Reservoir-sample the indexed heap TID for the post-build
+		 * trace (no extra scan; called outside tmpCtx so the sample
+		 * array survives the per-tuple reset) */
+		AtlRepackSampleHeaptid(buildstate, tid);
 	}
 }
 
@@ -725,12 +739,12 @@ InitBuildState(HnswBuildState * buildstate, Relation heap, Relation index, Index
 	buildstate->hnswshared = NULL;
 	buildstate->hnswarea = NULL;
 
-	/* ATL post-build repack state */
-	buildstate->atl_samples = NULL;
-	buildstate->atl_sample_cap = 0;
-	buildstate->atl_n_samples = 0;
-	buildstate->atl_samples_seen = 0;
-	buildstate->atl_context = NULL;
+	/* Re-layout state (sampling reservoir + pipeline context) */
+	buildstate->repack_samples = NULL;
+	buildstate->repack_sample_cap = 0;
+	buildstate->repack_n_samples = 0;
+	buildstate->repack_samples_seen = 0;
+	buildstate->repack_context = NULL;
 }
 
 /*
@@ -741,7 +755,6 @@ FreeBuildState(HnswBuildState * buildstate)
 {
 	MemoryContextDelete(buildstate->graphCtx);
 	MemoryContextDelete(buildstate->tmpCtx);
-	AtlRepackFreeSamples(buildstate);
 }
 
 /*
@@ -1114,6 +1127,10 @@ static void
 BuildIndex(Relation heap, Relation index, IndexInfo *indexInfo,
 		   HnswBuildState * buildstate, ForkNumber forkNum)
 {
+	/* Reproducible builds: reseed the level-assignment RNG when
+	 * hnsw.prng_seed is set (-1 keeps natural per-backend seeding). */
+	if (hnsw_prng_seed >= 0)
+		SeedRandom((uint64) hnsw_prng_seed);
 #ifdef HNSW_MEMORY
 	SeedRandom(42);
 #endif
@@ -1123,12 +1140,13 @@ BuildIndex(Relation heap, Relation index, IndexInfo *indexInfo,
 	BuildGraph(buildstate, forkNum);
 
 	/*
-	 * ATL: the vanilla index is fully materialized here (in-memory phase
-	 * flushed and/or on-disk inserts complete).  The repack pass only
-	 * reads it in stages 1-3; stage 4 rewrites pages in place.  All page
-	 * writes are covered by log_newpage_range below.
+	 * Affinity-aware re-layout: the index is fully materialized on
+	 * disk at this point (in-memory phase flushed and/or on-disk
+	 * inserts complete).  AtlRepackMain only reads it in its first
+	 * stages; on a failure there the insertion-order layout remains
+	 * intact.
 	 */
-	if (atl_enable || atl_repack)
+	if (atl_repack)
 		AtlRepackMain(buildstate);
 
 	if (RelationNeedsWAL(index) || forkNum == INIT_FORKNUM)

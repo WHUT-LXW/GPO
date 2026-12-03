@@ -9,6 +9,7 @@
 #include "commands/vacuum.h"
 #include "hnsw.h"
 #include "hnswatl.h"
+#include "hnswrepack.h"
 #include "miscadmin.h"
 #include "utils/float.h"
 #include "utils/guc.h"
@@ -29,6 +30,7 @@ static const struct config_enum_entry hnsw_iterative_scan_options[] = {
 int			hnsw_ef_search;
 int			hnsw_iterative_scan;
 int			hnsw_max_scan_tuples;
+int			hnsw_prng_seed = -1;
 double		hnsw_scan_mem_multiplier;
 int			hnsw_lock_tranche_id;
 static relopt_kind hnsw_relopt_kind;
@@ -89,21 +91,23 @@ HnswInit(void)
 							NULL, &hnsw_max_scan_tuples,
 							20000, 1, INT_MAX, PGC_USERSET, 0, NULL, NULL, NULL);
 
+	/* Reproducible builds: seed the level-assignment RNG (-1 = per-backend
+	 * strong seeding, i.e. natural run-to-run variance) */
+	DefineCustomIntVariable("hnsw.prng_seed",
+		"Seed for the HNSW build RNG (level assignment); -1 keeps natural per-backend seeding.",
+		NULL,
+		&hnsw_prng_seed,
+		-1, -1, INT_MAX,
+		PGC_USERSET, 0, NULL, NULL, NULL);
+
 	/* Same range as hash_mem_multiplier */
 	DefineCustomRealVariable("hnsw.scan_mem_multiplier", "Sets the multiple of work_mem to use for iterative scans",
 							 NULL, &hnsw_scan_mem_multiplier,
 							 1, 1, 1000, PGC_USERSET, 0, NULL, NULL, NULL);
 
-	DefineCustomBoolVariable("hnsw.atl_enable",
-		"Enables ATL (affinity-aware tuple layout) repacking after the index build.",
-		NULL,
-		&atl_enable,
-		false,
-		PGC_SUSET, 0, NULL, NULL, NULL);
-
 	DefineCustomBoolVariable("hnsw.atl_repack",
-		"Build a vanilla index (spilling allowed), then run the ATL post-build repack pass.",
-		"Equivalent to hnsw.atl_enable in this single-chain ATL implementation.",
+		"Rewrite the index in the affinity-aware write order after the build (ATL re-layout).",
+		"Builds the index in insertion order first, then traces the sampled queries on the stored index and rewrites both page chains in place.",
 		&atl_repack,
 		false,
 		PGC_SUSET, 0, NULL, NULL, NULL);
@@ -130,21 +134,21 @@ HnswInit(void)
 		PGC_USERSET, 0, NULL, NULL, NULL);
 
 	DefineCustomIntVariable("hnsw.atl_top_affinity",
-		"Number of top affinity entries to retain per tuple.",
+		"Number of top affinity entries to store per tuple.",
 		NULL,
 		&atl_top_affinity,
 		20, 5, 200,
 		PGC_USERSET, 0, NULL, NULL, NULL);
 
 	DefineCustomIntVariable("hnsw.atl_refine_iterations",
-		"Number of BNF-style refinement iterations (0 = skip refinement).",
+		"Number of BNF-style refinement iterations (0 = skip Phase 4).",
 		NULL,
 		&atl_refine_iterations,
 		5, 0, 50,
 		PGC_USERSET, 0, NULL, NULL, NULL);
 
 	DefineCustomRealVariable("hnsw.atl_decay_lambda",
-		"Time decay constant for ATL affinity (0 = auto = window/3).",
+		"Time decay constant for ATL affinity (0 = auto = W/3).",
 		NULL,
 		&atl_decay_lambda,
 		0.0, 0.0, 10000.0,
@@ -165,24 +169,17 @@ HnswInit(void)
 		PGC_USERSET, 0, NULL, NULL, NULL);
 
 	DefineCustomIntVariable("hnsw.atl_affinity_slots",
-		"Bounded Space-Saving slots per tuple row (0 = auto: ceil(1.6 * atl_top_affinity)).",
+		"Bounded Space-Saving slots per ElementTuple row (0 = auto: ceil(1.6 × atl_top_affinity)).",
 		NULL,
 		&atl_affinity_slots,
 		0, 0, 1024,
 		PGC_USERSET, 0, NULL, NULL, NULL);
 
 	DefineCustomIntVariable("hnsw.atl_affinity_slots_neighbor",
-		"Accepted for compatibility with the two-chain GPO repack; ignored by single-chain ATL.",
+		"Bounded Space-Saving slots per NeighborTuple row (0 = auto: min(atl_affinity_slots, top_affinity+4)).",
 		NULL,
 		&atl_affinity_slots_neighbor,
 		0, 0, 1024,
-		PGC_USERSET, 0, NULL, NULL, NULL);
-
-	DefineCustomBoolVariable("hnsw.atl_locality_score",
-		"Compute and log the locality score of the packing and of the assembled layout.",
-		NULL,
-		&atl_locality_score_enabled,
-		false,
 		PGC_USERSET, 0, NULL, NULL, NULL);
 
 	MarkGUCPrefixReserved("hnsw");
