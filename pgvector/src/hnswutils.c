@@ -304,6 +304,19 @@ HnswGetMetaPageInfo(Relation index, int *m, HnswElement * entryPoint)
 	if (unlikely(metap->magicNumber != HNSW_MAGIC_NUMBER))
 		elog(ERROR, "hnsw index is not valid");
 
+	/* Centralized NeighborTuple storage format requires version >= 2 */
+	if (unlikely(metap->version != HNSW_VERSION))
+		ereport(ERROR,
+				(errcode(ERRCODE_INDEX_CORRUPTED),
+				 errmsg("hnsw index storage version mismatch"),
+				 errdetail("Index \"%s\" uses storage version %u, "
+						   "but this server expects version %u.",
+						   RelationGetRelationName(index),
+						   metap->version, HNSW_VERSION),
+				 errhint("REINDEX INDEX %s to upgrade the index to the new format. "
+						 "This is required because the NeighborTuple storage layout has changed.",
+						 RelationGetRelationName(index))));
+
 	if (m != NULL)
 		*m = metap->m;
 
@@ -338,7 +351,7 @@ HnswGetEntryPoint(Relation index)
  * Update the metapage info
  */
 static void
-HnswUpdateMetaPageInfo(Page page, int updateEntry, HnswElement entryPoint, BlockNumber insertPage)
+HnswUpdateMetaPageInfo(Page page, int updateEntry, HnswElement entryPoint, BlockNumber insertPage, BlockNumber neighborInsertPage)
 {
 	HnswMetaPage metap = HnswPageGetMeta(page);
 
@@ -360,13 +373,16 @@ HnswUpdateMetaPageInfo(Page page, int updateEntry, HnswElement entryPoint, Block
 
 	if (BlockNumberIsValid(insertPage))
 		metap->insertPage = insertPage;
+
+	if (BlockNumberIsValid(neighborInsertPage))
+		metap->neighborInsertPage = neighborInsertPage;
 }
 
 /*
  * Update the metapage
  */
 void
-HnswUpdateMetaPage(Relation index, int updateEntry, HnswElement entryPoint, BlockNumber insertPage, ForkNumber forkNum, bool building)
+HnswUpdateMetaPage(Relation index, int updateEntry, HnswElement entryPoint, BlockNumber insertPage, BlockNumber neighborInsertPage, ForkNumber forkNum, bool building)
 {
 	Buffer		buf;
 	Page		page;
@@ -385,7 +401,7 @@ HnswUpdateMetaPage(Relation index, int updateEntry, HnswElement entryPoint, Bloc
 		page = GenericXLogRegisterBuffer(state, buf, 0);
 	}
 
-	HnswUpdateMetaPageInfo(page, updateEntry, entryPoint, insertPage);
+	HnswUpdateMetaPageInfo(page, updateEntry, entryPoint, insertPage, neighborInsertPage);
 
 	if (building)
 		MarkBufferDirty(buf);
