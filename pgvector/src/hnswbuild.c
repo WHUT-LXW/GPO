@@ -47,6 +47,7 @@
 #include "catalog/pg_type_d.h"
 #include "commands/progress.h"
 #include "hnsw.h"
+#include "hnswatl.h"
 #include "miscadmin.h"
 #include "optimizer/optimizer.h"
 #include "storage/bufmgr.h"
@@ -578,17 +579,26 @@ BuildCallback(Relation index, ItemPointer tid, Datum *values,
 	oldCtx = MemoryContextSwitchTo(buildstate->tmpCtx);
 
 	/* Insert tuple */
-	if (InsertTuple(index, values, isnull, tid, buildstate))
 	{
-		/* Update progress */
-		SpinLockAcquire(&graph->lock);
-		pgstat_progress_update_param(PROGRESS_CREATEIDX_TUPLES_DONE, ++graph->indtuples);
-		SpinLockRelease(&graph->lock);
-	}
+		bool		inserted = InsertTuple(index, values, isnull, tid, buildstate);
 
-	/* Reset memory context */
-	MemoryContextSwitchTo(oldCtx);
-	MemoryContextReset(buildstate->tmpCtx);
+		/* Update progress */
+		if (inserted)
+		{
+			SpinLockAcquire(&graph->lock);
+			pgstat_progress_update_param(PROGRESS_CREATEIDX_TUPLES_DONE, ++graph->indtuples);
+			SpinLockRelease(&graph->lock);
+		}
+
+		/* Reset memory context */
+		MemoryContextSwitchTo(oldCtx);
+		MemoryContextReset(buildstate->tmpCtx);
+
+		/* ATL: reservoir-sample the indexed heap TID for the post-build
+		 * trace.  Called outside tmpCtx so the array survives the reset. */
+		if (inserted)
+			AtlRepackSampleHeaptid(buildstate, tid);
+	}
 }
 
 /*
@@ -714,6 +724,13 @@ InitBuildState(HnswBuildState * buildstate, Relation heap, Relation index, Index
 	buildstate->hnswleader = NULL;
 	buildstate->hnswshared = NULL;
 	buildstate->hnswarea = NULL;
+
+	/* ATL post-build repack state */
+	buildstate->atl_samples = NULL;
+	buildstate->atl_sample_cap = 0;
+	buildstate->atl_n_samples = 0;
+	buildstate->atl_samples_seen = 0;
+	buildstate->atl_context = NULL;
 }
 
 /*
@@ -724,6 +741,7 @@ FreeBuildState(HnswBuildState * buildstate)
 {
 	MemoryContextDelete(buildstate->graphCtx);
 	MemoryContextDelete(buildstate->tmpCtx);
+	AtlRepackFreeSamples(buildstate);
 }
 
 /*
@@ -1103,6 +1121,15 @@ BuildIndex(Relation heap, Relation index, IndexInfo *indexInfo,
 	InitBuildState(buildstate, heap, index, indexInfo, forkNum);
 
 	BuildGraph(buildstate, forkNum);
+
+	/*
+	 * ATL: the vanilla index is fully materialized here (in-memory phase
+	 * flushed and/or on-disk inserts complete).  The repack pass only
+	 * reads it in stages 1-3; stage 4 rewrites pages in place.  All page
+	 * writes are covered by log_newpage_range below.
+	 */
+	if (atl_enable || atl_repack)
+		AtlRepackMain(buildstate);
 
 	if (RelationNeedsWAL(index) || forkNum == INIT_FORKNUM)
 		log_newpage_range(index, forkNum, 0, RelationGetNumberOfBlocksInFork(index, forkNum), true);

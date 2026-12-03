@@ -8,6 +8,7 @@
 #include "commands/progress.h"
 #include "commands/vacuum.h"
 #include "hnsw.h"
+#include "hnswatl.h"
 #include "miscadmin.h"
 #include "utils/float.h"
 #include "utils/guc.h"
@@ -92,6 +93,97 @@ HnswInit(void)
 	DefineCustomRealVariable("hnsw.scan_mem_multiplier", "Sets the multiple of work_mem to use for iterative scans",
 							 NULL, &hnsw_scan_mem_multiplier,
 							 1, 1, 1000, PGC_USERSET, 0, NULL, NULL, NULL);
+
+	DefineCustomBoolVariable("hnsw.atl_enable",
+		"Enables ATL (affinity-aware tuple layout) repacking after the index build.",
+		NULL,
+		&atl_enable,
+		false,
+		PGC_SUSET, 0, NULL, NULL, NULL);
+
+	DefineCustomBoolVariable("hnsw.atl_repack",
+		"Build a vanilla index (spilling allowed), then run the ATL post-build repack pass.",
+		"Equivalent to hnsw.atl_enable in this single-chain ATL implementation.",
+		&atl_repack,
+		false,
+		PGC_SUSET, 0, NULL, NULL, NULL);
+
+	DefineCustomIntVariable("hnsw.atl_sample_queries",
+		"Number of sample queries for ATL trace collection.",
+		NULL,
+		&atl_sample_queries,
+		200, 10, 2000,
+		PGC_USERSET, 0, NULL, NULL, NULL);
+
+	DefineCustomIntVariable("hnsw.atl_ef_search",
+		"ef_search value for ATL trace collection search.",
+		NULL,
+		&atl_ef_search,
+		64, 1, 1000,
+		PGC_USERSET, 0, NULL, NULL, NULL);
+
+	DefineCustomIntVariable("hnsw.atl_window",
+		"Co-visit window size for ATL trace processing.",
+		NULL,
+		&atl_window,
+		100, 10, 1000,
+		PGC_USERSET, 0, NULL, NULL, NULL);
+
+	DefineCustomIntVariable("hnsw.atl_top_affinity",
+		"Number of top affinity entries to retain per tuple.",
+		NULL,
+		&atl_top_affinity,
+		20, 5, 200,
+		PGC_USERSET, 0, NULL, NULL, NULL);
+
+	DefineCustomIntVariable("hnsw.atl_refine_iterations",
+		"Number of BNF-style refinement iterations (0 = skip refinement).",
+		NULL,
+		&atl_refine_iterations,
+		5, 0, 50,
+		PGC_USERSET, 0, NULL, NULL, NULL);
+
+	DefineCustomRealVariable("hnsw.atl_decay_lambda",
+		"Time decay constant for ATL affinity (0 = auto = window/3).",
+		NULL,
+		&atl_decay_lambda,
+		0.0, 0.0, 10000.0,
+		PGC_USERSET, 0, NULL, NULL, NULL);
+
+	DefineCustomIntVariable("hnsw.atl_seed_softmax",
+		"ATL seed selection softmax pool size (0 = deterministic).",
+		NULL,
+		&atl_seed_softmax,
+		10, 0, 100,
+		PGC_USERSET, 0, NULL, NULL, NULL);
+
+	DefineCustomIntVariable("hnsw.atl_max_memory",
+		"ATL maximum memory in MB (0 = auto = maintenance_work_mem * 0.5).",
+		NULL,
+		&atl_max_memory,
+		0, 0, 65536,
+		PGC_USERSET, 0, NULL, NULL, NULL);
+
+	DefineCustomIntVariable("hnsw.atl_affinity_slots",
+		"Bounded Space-Saving slots per tuple row (0 = auto: ceil(1.6 * atl_top_affinity)).",
+		NULL,
+		&atl_affinity_slots,
+		0, 0, 1024,
+		PGC_USERSET, 0, NULL, NULL, NULL);
+
+	DefineCustomIntVariable("hnsw.atl_affinity_slots_neighbor",
+		"Accepted for compatibility with the two-chain GPO repack; ignored by single-chain ATL.",
+		NULL,
+		&atl_affinity_slots_neighbor,
+		0, 0, 1024,
+		PGC_USERSET, 0, NULL, NULL, NULL);
+
+	DefineCustomBoolVariable("hnsw.atl_locality_score",
+		"Compute and log the locality score of the packing and of the assembled layout.",
+		NULL,
+		&atl_locality_score_enabled,
+		false,
+		PGC_USERSET, 0, NULL, NULL, NULL);
 
 	MarkGUCPrefixReserved("hnsw");
 }

@@ -13,3 +13,4 @@ regression.*
 *.lib
 *.exp
 .idea
+test/atl/atlpack_test

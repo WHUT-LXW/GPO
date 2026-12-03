@@ -299,6 +299,13 @@ typedef struct HnswBuildState
 	HnswLeader *hnswleader;
 	HnswShared *hnswshared;
 	char	   *hnswarea;
+
+	/* ATL post-build repack (see hnswatl.h) */
+	ItemPointerData *atl_samples;	/* BuildCallback reservoir of heap TIDs */
+	int			atl_sample_cap;	/* Capacity of atl_samples (S) */
+	int			atl_n_samples;	/* Samples currently held */
+	uint64		atl_samples_seen;	/* Tuples offered to the sampler */
+	MemoryContext atl_context;	/* Dedicated context for the repack pass */
 }			HnswBuildState;
 
 typedef struct HnswMetaPageData
